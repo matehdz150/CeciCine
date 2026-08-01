@@ -23,7 +23,11 @@ type ExtractorResponse = {
   subtitles?: string[];
 };
 
-const cache = new Map<string, PlayTvResult>();
+export const dynamic = "force-dynamic";
+
+const noStoreHeaders = {
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+};
 
 export async function GET(req: NextRequest) {
   const tmdbId = req.nextUrl.searchParams.get("tmdbId");
@@ -31,15 +35,10 @@ export async function GET(req: NextRequest) {
   const episode = req.nextUrl.searchParams.get("episode");
 
   if (!tmdbId || !season || !episode) {
-    return Response.json({ success: false, error: "missing params" }, { status: 400 });
-  }
-
-  const cacheKey = `${tmdbId}-${season}-${episode}`;
-
-  // ⚡ cache
-  if (cache.has(cacheKey)) {
-    console.log("⚡ cache hit:", cacheKey);
-    return Response.json(cache.get(cacheKey));
+    return Response.json(
+      { success: false, error: "missing params" },
+      { status: 400, headers: noStoreHeaders },
+    );
   }
 
   const extractorServiceUrls = getExtractorServiceUrls();
@@ -158,9 +157,7 @@ export async function GET(req: NextRequest) {
         provider: url,
       };
 
-      cache.set(cacheKey, result);
-
-      return Response.json(result);
+      return Response.json(result, { headers: noStoreHeaders });
     } catch (e: unknown) {
       if (e instanceof Error && e.name === "AbortError") {
         console.log("⏱️ timeout:", url);
@@ -170,8 +167,11 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  return Response.json({
-    success: false,
-    error: "no provider worked",
-  });
+  return Response.json(
+    {
+      success: false,
+      error: "no provider worked",
+    },
+    { headers: noStoreHeaders },
+  );
 }

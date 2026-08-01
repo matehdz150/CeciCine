@@ -1,6 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import Hls from "hls.js";
 import {
   Play,
@@ -10,8 +16,14 @@ import {
   Maximize,
   Minimize,
   Languages,
-  Check,
 } from "lucide-react";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 function formatTime(seconds: number) {
   if (!seconds || isNaN(seconds)) return "00:00";
@@ -31,9 +43,35 @@ function getLangLabel(lang: string) {
   return lang?.toUpperCase() || "Unknown";
 }
 
-type SubtitleItem = {
+export type SubtitleItem = {
   url: string;
   lang: string;
+};
+
+export type PlayerSnapshot = {
+  currentTime: number;
+  isPlaying: boolean;
+  activeSubtitle: SubtitleItem | null;
+};
+
+export type PlayerHandle = {
+  playAt: (currentTime: number) => void;
+  pauseAt: (currentTime: number) => void;
+  seekTo: (currentTime: number) => void;
+  setSubtitle: (subtitle: SubtitleItem | null) => void;
+  getSnapshot: () => PlayerSnapshot;
+};
+
+type PlayerProps = {
+  src: string;
+  subtitles?: SubtitleItem[];
+  autoPlay?: boolean;
+  onReady?: () => void;
+  onPlay?: (currentTime: number) => void;
+  onPause?: (currentTime: number) => void;
+  onSeek?: (currentTime: number) => void;
+  onSubtitleChange?: (subtitle: SubtitleItem | null) => void;
+  onEnded?: (currentTime: number) => void;
 };
 
 type FullscreenElement = HTMLElement & {
@@ -63,18 +101,26 @@ function getTrackLangCode(lang: string) {
   return "und";
 }
 
-export default function Player({
-  src,
-  subtitles = [],
-}: {
-  src: string;
-  subtitles?: SubtitleItem[];
-}) {
+const Player = forwardRef<PlayerHandle, PlayerProps>(function Player(
+  {
+    src,
+    subtitles = [],
+    autoPlay = true,
+    onReady,
+    onPlay,
+    onPause,
+    onSeek,
+    onSubtitleChange,
+    onEnded,
+  },
+  ref,
+) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const trackRef = useRef<HTMLTrackElement>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const isSeekingRef = useRef(false);
+  const readySentRef = useRef(false);
 
   const [playing, setPlaying] = useState(true);
   const [muted, setMuted] = useState(true); // 🔥 START MUTED
@@ -88,12 +134,67 @@ export default function Player({
   const [selectedSubtitleUrl, setSelectedSubtitleUrl] = useState<string | null>(
     null,
   );
-  const [subtitleMenuOpen, setSubtitleMenuOpen] = useState(false);
   const selectedSubtitle = subtitles.find(
     (subtitle) => subtitle.url === selectedSubtitleUrl,
   );
 
   const hideTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const setRemoteTime = (video: HTMLVideoElement, nextTime: number) => {
+    if (
+      video.readyState === 0 ||
+      !Number.isFinite(nextTime) ||
+      Math.abs(video.currentTime - nextTime) < 1
+    ) {
+      return;
+    }
+
+    video.currentTime = Math.max(0, nextTime);
+  };
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      playAt(nextTime) {
+        const video = videoRef.current;
+        if (!video || video.readyState === 0) return;
+
+        setRemoteTime(video, nextTime);
+
+        if (video.paused) {
+          video.play().catch(() => {});
+        }
+      },
+      pauseAt(nextTime) {
+        const video = videoRef.current;
+        if (!video || video.readyState === 0) return;
+
+        setRemoteTime(video, nextTime);
+
+        if (!video.paused) {
+          video.pause();
+        }
+      },
+      seekTo(nextTime) {
+        const video = videoRef.current;
+        if (!video) return;
+        setRemoteTime(video, nextTime);
+      },
+      setSubtitle(subtitle) {
+        setSelectedSubtitleUrl(subtitle?.url || null);
+      },
+      getSnapshot() {
+        const video = videoRef.current;
+
+        return {
+          currentTime: video?.currentTime || 0,
+          isPlaying: Boolean(video && !video.paused),
+          activeSubtitle: selectedSubtitle || null,
+        };
+      },
+    }),
+    [selectedSubtitle],
+  );
 
   // =========================
   // 🎬 HLS + AUTOPLAY FIX
@@ -101,22 +202,42 @@ export default function Player({
   useEffect(() => {
     if (!videoRef.current) return;
     const video = videoRef.current;
+    readySentRef.current = false;
+
+    const notifyReady = () => {
+      if (readySentRef.current) return;
+      readySentRef.current = true;
+      onReady?.();
+    };
 
     if (Hls.isSupported()) {
       const hls = new Hls({ enableWorker: true });
+      video.addEventListener("loadedmetadata", notifyReady, { once: true });
       hls.loadSource(src);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        video.muted = true;
-        video.play().catch(() => {});
+        if (autoPlay) {
+          video.muted = true;
+          video.play().catch(() => {});
+        }
       });
 
-      return () => hls.destroy();
+      return () => {
+        video.removeEventListener("loadedmetadata", notifyReady);
+        hls.destroy();
+      };
     }
 
     video.src = src;
-  }, [src]);
+    video.addEventListener("loadedmetadata", notifyReady, { once: true });
+
+    if (autoPlay) {
+      video.play().catch(() => {});
+    }
+
+    return () => video.removeEventListener("loadedmetadata", notifyReady);
+  }, [autoPlay, onReady, src]);
 
   useEffect(() => {
     const fullscreenDocument = document as FullscreenDocument;
@@ -151,12 +272,48 @@ export default function Player({
       setPlaying(!video.paused);
     };
 
-    video.addEventListener("timeupdate", update);
-    video.addEventListener("loadedmetadata", () =>
-      setDuration(video.duration || 0),
-    );
+    const handlePlay = () => {
+      setPlaying(true);
+    };
 
-    return () => video.removeEventListener("timeupdate", update);
+    const handlePause = () => {
+      setPlaying(false);
+    };
+
+    const handleEnded = () => {
+      setPlaying(false);
+      onEnded?.(video.currentTime);
+    };
+
+    video.addEventListener("timeupdate", update);
+    video.addEventListener("loadedmetadata", update);
+    video.addEventListener("durationchange", update);
+    video.addEventListener("play", handlePlay);
+    video.addEventListener("pause", handlePause);
+    video.addEventListener("ended", handleEnded);
+
+    return () => {
+      video.removeEventListener("timeupdate", update);
+      video.removeEventListener("loadedmetadata", update);
+      video.removeEventListener("durationchange", update);
+      video.removeEventListener("play", handlePlay);
+      video.removeEventListener("pause", handlePause);
+      video.removeEventListener("ended", handleEnded);
+    };
+  }, [onEnded]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    const updateDuration = () => setDuration(video.duration || 0);
+    video.addEventListener("loadedmetadata", updateDuration);
+    video.addEventListener("durationchange", updateDuration);
+
+    return () => {
+      video.removeEventListener("loadedmetadata", updateDuration);
+      video.removeEventListener("durationchange", updateDuration);
+    };
   }, []);
 
   // =========================
@@ -169,8 +326,6 @@ export default function Player({
     video.muted = false;
     video.volume = 1;
     setMuted(false);
-
-    video.play().catch(() => {});
   };
 
   // =========================
@@ -181,20 +336,12 @@ export default function Player({
     if (!video) return;
 
     if (video.paused) {
-      video.play().catch(() => {});
+      video.play().then(() => onPlay?.(video.currentTime)).catch(() => {});
       return;
     }
 
     video.pause();
-  };
-
-  const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const percent = Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 1);
-
-    if (videoRef.current?.duration) {
-      videoRef.current.currentTime = percent * videoRef.current.duration;
-    }
+    onPause?.(video.currentTime);
   };
 
   const seekToClientX = (clientX: number) => {
@@ -218,8 +365,13 @@ export default function Player({
   };
 
   const stopSeeking = (event: React.PointerEvent<HTMLDivElement>) => {
+    const video = videoRef.current;
     isSeekingRef.current = false;
     event.currentTarget.releasePointerCapture?.(event.pointerId);
+
+    if (video) {
+      onSeek?.(video.currentTime);
+    }
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -339,7 +491,8 @@ export default function Player({
       {/* VIDEO */}
       <video
         ref={videoRef}
-        autoPlay
+        autoPlay={autoPlay}
+        muted={muted}
         playsInline
         className="w-full h-full object-contain"
       >
@@ -383,7 +536,6 @@ export default function Player({
           onPointerMove={handlePointerMove}
           onPointerUp={stopSeeking}
           onPointerCancel={stopSeeking}
-          onClick={handleSeek}
           style={{ touchAction: "none" }}
         >
           <div
@@ -416,42 +568,44 @@ export default function Player({
             </button>
 
             {/* SUBS */}
-            <div className="relative" onClick={(e) => e.stopPropagation()} >
-              <button onClick={() => setSubtitleMenuOpen((p) => !p)}>
-                <Languages size={22} />
-              </button>
+            <div className="w-40" onClick={(e) => e.stopPropagation()}>
+              <Select
+                value={selectedSubtitleUrl || "__off__"}
+                onValueChange={(value) => {
+                  if (value === "__off__") {
+                    setSelectedSubtitleUrl(null);
+                    onSubtitleChange?.(null);
+                    return;
+                  }
 
-              {subtitleMenuOpen && (
-                <div className="absolute bottom-12 right-0 w-52 bg-black/90 rounded-xl border border-white/10" onClick={(e) => e.stopPropagation()} >
-                  <button
-                    onClick={() => {
-                      setSelectedSubtitleUrl(null);
-                      setSubtitleMenuOpen(false);
-                    }}
-                    className="flex justify-between w-full px-3 py-2 text-sm"
-                  >
-                    Off
-                    {!selectedSubtitleUrl && <Check size={14} />}
-                  </button>
-                  {subtitles.map((s, i) => (
-                    <button
-                      key={i}
-                      onClick={() => {
-                        setSelectedSubtitleUrl(s.url);
-                        setSubtitleMenuOpen(false);
-                      }}
-                      className="flex justify-between w-full px-3 py-2 text-sm"
-                    >
-                      {getLangLabel(s.lang)}
-                      {selectedSubtitleUrl === s.url && <Check size={14} />}
-                    </button>
+                  const subtitle = subtitles.find((item) => item.url === value);
+                  setSelectedSubtitleUrl(value);
+                  onSubtitleChange?.(subtitle || null);
+                }}
+              >
+                <SelectTrigger className="h-9 rounded-full bg-black/60 px-3">
+                  <div className="flex items-center gap-2 truncate">
+                    <Languages size={18} />
+                    <SelectValue placeholder="Subtítulos" />
+                  </div>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__off__">Off</SelectItem>
+                  {subtitles.map((subtitle, index) => (
+                    <SelectItem key={`${subtitle.url}-${index}`} value={subtitle.url}>
+                      {getLangLabel(subtitle.lang)}
+                    </SelectItem>
                   ))}
-                </div>
-              )}
+                </SelectContent>
+              </Select>
             </div>
           </div>
         </div>
       </div>
     </div>
   );
-}
+});
+
+Player.displayName = "Player";
+
+export default Player;

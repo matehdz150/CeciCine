@@ -1,7 +1,3 @@
-import {
-  buildExtractorUrl,
-  getExtractorServiceUrls,
-} from "@/lib/extractorService";
 import { getWyzieSubs } from "@/lib/getSubs";
 import { limitSubtitles } from "@/lib/subtitleSelection";
 import { NextRequest } from "next/server";
@@ -23,52 +19,197 @@ type ExtractorResponse = {
   subtitles?: string[];
 };
 
-type CacheEntry = {
-  data: PlayResult;
-  expiresAt: number;
+type ExtractionWinner = {
+  data: ExtractorResponse & { stream: string };
+  provider: string;
 };
 
-const CACHE_TTL_MS = 1000 * 60 * 60 * 2; // 2 horas
+const EXTRACTOR_TIMEOUT_MS = 45_000;
+const EXTRACTOR_URLS = [
+  "http://extractor-a:3005",
+  "http://extractor-b:3005",
+  "http://extractor-c:3005",
+] as const;
 
-// 🔥 cache simple con TTL (puedes cambiar a Redis después)
-const cache = new Map<string, CacheEntry>();
+export const dynamic = "force-dynamic";
 
-setInterval(() => {
-  const now = Date.now();
+const noStoreHeaders = {
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+};
 
-  for (const [key, value] of cache.entries()) {
-    if (now >= value.expiresAt) {
-      cache.delete(key);
+const inFlight = new Map<string, Promise<PlayResult | null>>();
+
+function getStreamRequestHeaders(streamUrl: string) {
+  const origin = new URL(streamUrl).origin;
+
+  return {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+    Referer: `${origin}/`,
+    Accept: "*/*",
+  };
+}
+
+function getValidStreamUrl(stream?: string) {
+  if (!stream) return null;
+
+  try {
+    const parsed = new URL(stream);
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
     }
-  }
 
-  console.log("🧹 cache cleaned:", cache.size);
-}, 1000 * 60 * 30);
+    return stream;
+  } catch {
+    return null;
+  }
+}
+
+async function canProxyStream(streamUrl: string) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5_000);
+
+  try {
+    const response = await fetch(streamUrl, {
+      cache: "no-store",
+      headers: getStreamRequestHeaders(streamUrl),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) return false;
+
+    const contentType = response.headers.get("content-type") || "";
+
+    if (contentType.includes("mpegurl") || streamUrl.includes(".m3u8")) {
+      const text = await response.text();
+      return text.trimStart().startsWith("#EXTM3U");
+    }
+
+    return !contentType.includes("text/html");
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function tryProviderWithExtractor(
+  providerUrl: string,
+  extractorUrl: string,
+  tmdbId: string,
+  raceSignal: AbortSignal,
+): Promise<ExtractionWinner> {
+  const attemptController = new AbortController();
+  const abortAttempt = () => attemptController.abort(raceSignal.reason);
+  const timeout = setTimeout(
+    () => attemptController.abort(new Error("extractor timeout")),
+    EXTRACTOR_TIMEOUT_MS,
+  );
+
+  raceSignal.addEventListener("abort", abortAttempt, { once: true });
+
+  try {
+    const requestUrl = new URL("/extract", extractorUrl);
+    requestUrl.searchParams.set("url", providerUrl);
+    requestUrl.searchParams.set("tmdbId", tmdbId);
+
+    console.log("🛰️ extractor attempt:", extractorUrl, providerUrl);
+
+    const response = await fetch(requestUrl, {
+      signal: attemptController.signal,
+      cache: "no-store",
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => "");
+
+      console.log(
+        "❌ extractor status:",
+        response.status,
+        response.statusText,
+        extractorUrl,
+        providerUrl,
+      );
+
+      if (errorBody) {
+        console.log("❌ extractor body:", errorBody.slice(0, 500));
+      }
+
+      throw new Error(`extractor returned ${response.status}`);
+    }
+
+    const data = (await response.json()) as ExtractorResponse;
+    const stream = getValidStreamUrl(data.stream);
+
+    if (!stream) {
+      throw new Error("extractor returned no valid stream");
+    }
+
+    return {
+      data: {
+        ...data,
+        stream,
+      },
+      provider: providerUrl,
+    };
+  } finally {
+    clearTimeout(timeout);
+    raceSignal.removeEventListener("abort", abortAttempt);
+  }
+}
 
 export async function GET(req: NextRequest) {
   const tmdbId = req.nextUrl.searchParams.get("tmdbId");
 
   if (!tmdbId) {
-    return Response.json({ success: false });
+    return Response.json({ success: false }, { headers: noStoreHeaders });
   }
 
-  // ⚡ CACHE HIT
-  const cached = cache.get(tmdbId);
+  const current = inFlight.get(tmdbId);
 
-  if (cached) {
-    if (Date.now() < cached.expiresAt) {
-      console.log("⚡ cache hit:", tmdbId);
-      return Response.json(cached.data);
+  if (current) {
+    console.log("⏳ play in-flight:", tmdbId);
+    const result = await current;
+
+    if (result) {
+      return Response.json(result, { headers: noStoreHeaders });
     }
 
-    console.log("🗑️ cache expired:", tmdbId);
-    cache.delete(tmdbId);
+    return Response.json(
+      {
+        success: false,
+        error: "no provider worked",
+      },
+      { headers: noStoreHeaders },
+    );
   }
 
-  const extractorServiceUrls = getExtractorServiceUrls();
+  const extraction = resolvePlayResult(tmdbId, req.signal).finally(() => {
+    inFlight.delete(tmdbId);
+  });
 
-  console.log("🧩 extractor env raw:", process.env.EXTRACTOR_SERVICE_URL ?? "(unset)");
-  console.log("🧩 extractor candidates:", extractorServiceUrls);
+  inFlight.set(tmdbId, extraction);
+
+  const result = await extraction;
+
+  if (result) {
+    return Response.json(result, { headers: noStoreHeaders });
+  }
+
+  return Response.json(
+    {
+      success: false,
+      error: "no provider worked",
+    },
+    { headers: noStoreHeaders },
+  );
+}
+
+async function resolvePlayResult(
+  tmdbId: string,
+  requestSignal: AbortSignal,
+): Promise<PlayResult | null> {
 
   // 🥇 mejor ordenados (más rápidos primero)
   const providers = [
@@ -95,128 +236,109 @@ export async function GET(req: NextRequest) {
     (id: string) => `https://autoembed.cc/embed/movie/${id}`,
   ];
 
-  for (const buildUrl of providers) {
-    const url = buildUrl(tmdbId);
+  const providerUrls = providers.map((buildUrl) => buildUrl(tmdbId));
+  const raceController = new AbortController();
+  const abortRace = () => raceController.abort(requestSignal.reason);
+  let nextProviderIndex = 0;
 
-    console.log("🔍 probando:", url);
+  requestSignal.addEventListener("abort", abortRace, { once: true });
 
-    try {
-      const controller = new AbortController();
+  const wyzieSubsPromise = getWyzieSubs(tmdbId).catch((error: unknown) => {
+    console.log(
+      "⚠️ wyzie fallback:",
+      error instanceof Error ? error.message : error,
+    );
+    return [] as Subtitle[];
+  });
 
-      setTimeout(() => controller.abort(), 25000);
+  const runExtractorWorker = async (
+    extractorUrl: string,
+  ): Promise<ExtractionWinner> => {
+    while (!raceController.signal.aborted) {
+      const providerIndex = nextProviderIndex;
+      nextProviderIndex += 1;
 
-      console.log("⏱️ esperando extractor...");
+      const providerUrl = providerUrls[providerIndex];
 
-      let data: ExtractorResponse | null = null;
-
-      for (const extractorServiceUrl of extractorServiceUrls) {
-        const extractorUrl = buildExtractorUrl(extractorServiceUrl, url);
-
-        try {
-          console.log("🛰️ extractor:", extractorUrl);
-
-          const response = await fetch(extractorUrl, {
-            signal: controller.signal,
-          });
-
-          if (!response.ok) {
-            const errorBody = await response.text().catch(() => "");
-            console.log(
-              "❌ extractor status:",
-              response.status,
-              response.statusText,
-              extractorUrl,
-            );
-            if (errorBody) {
-              console.log("❌ extractor body:", errorBody.slice(0, 500));
-            }
-            continue;
-          }
-
-          data = (await response.json()) as ExtractorResponse;
-          break;
-        } catch (extractorError: unknown) {
-          if (
-            extractorError instanceof Error &&
-            extractorError.name === "AbortError"
-          ) {
-            throw extractorError;
-          }
-
-          console.log(
-            "💀 extractor fetch failed:",
-            extractorUrl,
-            extractorError instanceof Error
-              ? extractorError.message
-              : extractorError,
-          );
-          if (extractorError instanceof Error && extractorError.stack) {
-            console.log("💀 extractor stack:", extractorError.stack);
-          }
-        }
+      if (!providerUrl) {
+        throw new Error(`${extractorUrl} exhausted provider queue`);
       }
-
-      if (!data) {
-        console.log("❌ extractor unavailable para:", url);
-        continue;
-      }
-
-      console.log("📦 extractor response:", data);
-
-      if (!data.stream) {
-        console.log("❌ sin stream:", url);
-        continue;
-      }
-
-      console.log("🏆 ganador:", url);
-
-      // 🎬 SUBS
-      let wyzieSubs: Subtitle[] = [];
 
       try {
-        wyzieSubs = await getWyzieSubs(tmdbId);
-      } catch {
-        console.log("⚠️ wyzie fallback");
-      }
+        const winner = await tryProviderWithExtractor(
+          providerUrl,
+          extractorUrl,
+          tmdbId,
+          raceController.signal,
+        );
 
-      const finalSubs =
-        wyzieSubs.length > 0
-          ? wyzieSubs
-          : (data.subtitles || []).map((s: string) => ({
-              url: s,
-              lang: "unknown",
-            }));
+        console.log("🏆 ganador:", providerUrl, "extractor:", extractorUrl);
+        raceController.abort(new Error("extractor winner found"));
+        return winner;
+      } catch (error: unknown) {
+        if (raceController.signal.aborted) {
+          throw error;
+        }
 
-      const selectedSubtitles = limitSubtitles(finalSubs);
+        const isTimeout =
+          error instanceof Error &&
+          (error.name === "AbortError" ||
+            error.message === "extractor timeout");
 
-      const result: PlayResult = {
-        success: true,
-        stream: `/api/stream?url=${encodeURIComponent(data.stream)}`,
-        subtitles: selectedSubtitles.map((s) => ({
-          url: `/api/subtitle?url=${encodeURIComponent(s.url)}`,
-          lang: s.lang,
-        })),
-        provider: url,
-      };
-
-      // 💾 guardar cache
-      cache.set(tmdbId, {
-        data: result,
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-
-      return Response.json(result);
-    } catch (e: unknown) {
-      if (e instanceof Error && e.name === "AbortError") {
-        console.log("⏱️ timeout:", url);
-      } else {
-        console.log("💀 error:", url, e instanceof Error ? e.message : e);
+        console.log(
+          isTimeout ? "⏱️ extractor timeout:" : "❌ provider failed:",
+          extractorUrl,
+          providerUrl,
+          error instanceof Error ? error.message : error,
+        );
       }
     }
+
+    throw new Error(`${extractorUrl} worker aborted`);
+  };
+
+  let winner: ExtractionWinner;
+
+  try {
+    winner = await Promise.any(
+      EXTRACTOR_URLS.map((extractorUrl) => runExtractorWorker(extractorUrl)),
+    );
+  } catch {
+    return null;
+  } finally {
+    raceController.abort();
+    requestSignal.removeEventListener("abort", abortRace);
   }
 
-  return Response.json({
-    success: false,
-    error: "no provider worked",
-  });
+  const wyzieSubs = await wyzieSubsPromise;
+  const finalSubs =
+    wyzieSubs.length > 0
+      ? wyzieSubs
+      : (winner.data.subtitles || []).map((url) => ({
+          url,
+          lang: "unknown",
+        }));
+
+  const selectedSubtitles = limitSubtitles(finalSubs);
+
+  const proxyable = await canProxyStream(winner.data.stream);
+  const stream = proxyable
+    ? `/api/stream?url=${encodeURIComponent(winner.data.stream)}`
+    : winner.data.stream;
+
+  if (!proxyable) {
+    console.log("⚠️ proxy blocked, returning direct stream:", winner.provider);
+  }
+
+  const result: PlayResult = {
+    success: true,
+    stream,
+    subtitles: selectedSubtitles.map((subtitle) => ({
+      url: `/api/subtitle?url=${encodeURIComponent(subtitle.url)}`,
+      lang: subtitle.lang,
+    })),
+    provider: winner.provider,
+  };
+
+  return result;
 }

@@ -2,10 +2,14 @@ FROM ghcr.io/puppeteer/puppeteer:latest
 
 WORKDIR /app
 
-COPY package.json ./
+ENV PUPPETEER_CACHE_DIR=/home/pptruser/.cache/puppeteer
+ENV PUPPETEER_EXECUTABLE_PATH=/home/pptruser/.cache/puppeteer/chrome/linux-149.0.7827.22/chrome-linux64/chrome
+ENV PUPPETEER_SKIP_DOWNLOAD=true
+
+COPY package*.json ./
+
 RUN npm install
 
-RUN ls -la
 COPY . .
 
 EXPOSE 3005

@@ -1,0 +1,82 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: watch-room
+  namespace: app
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: watch-room
+  namespace: app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: watch-room
+  template:
+    metadata:
+      labels:
+        app: watch-room
+    spec:
+      serviceAccountName: watch-room
+      terminationGracePeriodSeconds: 15
+      imagePullSecrets:
+        - name: ecr-secret
+      containers:
+        - name: watch-room
+          image: 087889135164.dkr.ecr.us-east-1.amazonaws.com/watch-room:20260614-watch-room-v2
+          ports:
+            - containerPort: 3010
+          env:
+            - name: AWS_REGION
+              value: us-east-1
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: watch-room-aws
+                  key: access-key-id
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: watch-room-aws
+                  key: secret-access-key
+            - name: WATCH_ROOMS_TABLE
+              value: watchRooms
+            - name: WATCH_ROOM_TTL_SECONDS
+              value: "21600"
+            - name: WATCH_ROOM_ACTIVITY_TTL_SECONDS
+              value: "7200"
+            - name: WATCH_ROOM_ENDED_TTL_SECONDS
+              value: "3600"
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3010
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3010
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: watch-room
+  namespace: app
+spec:
+  selector:
+    app: watch-room
+  ports:
+    - port: 3010
+      targetPort: 3010

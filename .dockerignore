@@ -1,0 +1,6 @@
+services
+.next
+node_modules
+.git
+.env
+k8s

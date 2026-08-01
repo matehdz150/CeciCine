@@ -2,7 +2,17 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Cat, Flower2, Leaf, Search, Sparkles, Stars } from "lucide-react";
+import { useActiveWatchRooms } from "@/hooks/useActiveWatchRooms";
+import {
+  Cat,
+  CirclePlay,
+  Flower2,
+  Leaf,
+  Search,
+  Sparkles,
+  Stars,
+  Users,
+} from "lucide-react";
 
 type Movie = {
   id: number;
@@ -17,6 +27,8 @@ export default function HomePageClient() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [results, setResults] = useState<Movie[]>([]);
   const [recommend, setRecommend] = useState<Movie[]>([]);
+  const [roomMovies, setRoomMovies] = useState<Record<string, Movie>>({});
+  const activeRooms = useActiveWatchRooms();
 
   const router = useRouter();
   const activeSearch = (searchParams.get("q") || "").trim();
@@ -55,6 +67,38 @@ export default function HomePageClient() {
       cancelled = true;
     };
   }, [activeSearch]);
+
+  useEffect(() => {
+    const missingTmdbIds = [
+      ...new Set(
+        activeRooms
+          .map((room) => room.tmdbId)
+          .filter((tmdbId) => !roomMovies[tmdbId]),
+      ),
+    ];
+
+    if (missingTmdbIds.length === 0) return;
+
+    let cancelled = false;
+
+    void Promise.all(
+      missingTmdbIds.map(async (tmdbId) => {
+        const response = await fetch(`/api/movie?id=${tmdbId}`);
+        return [tmdbId, await response.json()] as const;
+      }),
+    ).then((movies) => {
+      if (cancelled) return;
+
+      setRoomMovies((current) => ({
+        ...current,
+        ...Object.fromEntries(movies),
+      }));
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRooms, roomMovies]);
 
   const search = async () => {
     const trimmedQuery = searchInputRef.current?.value.trim() || "";
@@ -125,6 +169,76 @@ export default function HomePageClient() {
             </button>
           </div>
         </div>
+
+        {!activeSearch && activeRooms.length > 0 && (
+          <section className="mb-8 sm:mb-10">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-semibold sm:text-xl">
+                  Salas activas
+                </h2>
+                <p className="text-xs text-gray-400 sm:text-sm">
+                  Únete y mira la película sincronizada con los demás.
+                </p>
+              </div>
+              <span className="rounded-full bg-green-400/10 px-3 py-1 text-xs text-green-300">
+                {activeRooms.length} activas
+              </span>
+            </div>
+
+            <div className="flex gap-4 overflow-x-auto pb-2">
+              {activeRooms.map((room) => {
+                const movie = roomMovies[room.tmdbId];
+
+                return (
+                  <button
+                    key={room.roomId}
+                    type="button"
+                    onClick={() =>
+                      router.push(
+                        `/watch/${room.tmdbId}?room=${encodeURIComponent(
+                          room.roomId,
+                        )}`,
+                      )
+                    }
+                    className="group relative min-h-36 w-72 shrink-0 overflow-hidden rounded-2xl border border-green-400/20 bg-[#1a1a22] text-left"
+                  >
+                    {movie?.backdrop_path && (
+                      <img
+                        src={`https://image.tmdb.org/t/p/w780${movie.backdrop_path}`}
+                        alt=""
+                        className="absolute inset-0 h-full w-full object-cover opacity-45 transition group-hover:scale-105"
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black via-black/60 to-transparent" />
+                    <div className="relative flex min-h-36 flex-col justify-between p-4">
+                      <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-1.5 rounded-full bg-green-400/15 px-2.5 py-1 text-xs text-green-200 backdrop-blur">
+                          <span className="h-2 w-2 rounded-full bg-green-400" />
+                          En vivo
+                        </span>
+                        <span className="flex items-center gap-1 text-xs text-gray-200">
+                          <Users size={14} />
+                          {room.userCount}
+                        </span>
+                      </div>
+
+                      <div>
+                        <p className="line-clamp-1 font-semibold">
+                          {movie?.title || `Película ${room.tmdbId}`}
+                        </p>
+                        <span className="mt-1 flex items-center gap-1.5 text-xs text-gray-300">
+                          <CirclePlay size={14} />
+                          Entrar a la sala
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {recommend.length > 0 &&
           !results.length &&

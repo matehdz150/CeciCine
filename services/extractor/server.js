@@ -1,7 +1,6 @@
 import express from "express";
 import { extractVideoData } from "./extractM3U8.js";
 
-const cache = new Map();
 const inFlight = new Map();
 
 const app = express();
@@ -15,17 +14,12 @@ app.get("/extract", async (req, res) => {
     }
 
     const start = Date.now();
-
-    // ⚡ CACHE
-    if (tmdbId && cache.has(tmdbId)) {
-      console.log("⚡ cache hit:", tmdbId);
-      return res.json(cache.get(tmdbId));
-    }
+    const inFlightKey = tmdbId ? `${tmdbId}:${url}` : null;
 
     // ⏳ evitar duplicados
-    if (tmdbId && inFlight.has(tmdbId)) {
-      console.log("⏳ esperando:", tmdbId);
-      return res.json(await inFlight.get(tmdbId));
+    if (inFlightKey && inFlight.has(inFlightKey)) {
+      console.log("⏳ esperando:", inFlightKey);
+      return res.json(await inFlight.get(inFlightKey));
     }
 
     console.log("🎬 extracting:", url);
@@ -38,23 +32,17 @@ app.get("/extract", async (req, res) => {
         subtitles: data.subtitles,
       };
 
-      if (tmdbId && result.stream && result.stream.includes("http")) {
-        cache.set(tmdbId, result);
-
-        setTimeout(() => cache.delete(tmdbId), 1000 * 60 * 30);
-      }
-
       return result;
     })();
 
-    if (tmdbId) {
-      inFlight.set(tmdbId, promise);
+    if (inFlightKey) {
+      inFlight.set(inFlightKey, promise);
     }
 
     const result = await promise;
 
-    if (tmdbId) {
-      inFlight.delete(tmdbId);
+    if (inFlightKey) {
+      inFlight.delete(inFlightKey);
     }
 
     console.log("⏱️ tiempo:", Date.now() - start, "ms");

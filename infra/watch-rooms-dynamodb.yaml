@@ -1,0 +1,48 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: DynamoDB table for temporary Watch Room state.
+
+Parameters:
+  TableName:
+    Type: String
+    Default: watchRooms
+
+Resources:
+  WatchRoomsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref TableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: roomId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: roomId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      SSESpecification:
+        SSEEnabled: true
+
+  WatchRoomServicePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Read and write access for the Watch Room service.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+            Resource: !GetAtt WatchRoomsTable.Arn
+
+Outputs:
+  TableName:
+    Value: !Ref WatchRoomsTable
+  TableArn:
+    Value: !GetAtt WatchRoomsTable.Arn
+  ServicePolicyArn:
+    Value: !Ref WatchRoomServicePolicy

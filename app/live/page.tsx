@@ -1,7 +1,14 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import Hls from "hls.js";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 type Stream = {
   name: string;
@@ -11,7 +18,6 @@ type Stream = {
 
 export default function StreamsPage() {
   const [streams, setStreams] = useState<Stream[]>([]);
-  const [filtered, setFiltered] = useState<Stream[]>([]);
   const [selected, setSelected] = useState<Stream | null>(null);
   const [search, setSearch] = useState("");
 
@@ -23,17 +29,16 @@ export default function StreamsPage() {
       .then((res) => res.json())
       .then((data) => {
         setStreams(data);
-        setFiltered(data);
       });
   }, []);
 
   // 🔎 filtro búsqueda
-  useEffect(() => {
-    const f = streams.filter((s) =>
+  const filtered = useMemo(
+    () => streams.filter((s) =>
       s.name.toLowerCase().includes(search.toLowerCase()),
-    );
-    setFiltered(f);
-  }, [search, streams]);
+    ),
+    [search, streams],
+  );
 
   useEffect(() => {
     if (!selected || !videoRef.current) return;
@@ -84,8 +89,25 @@ export default function StreamsPage() {
     <div className="flex h-screen bg-black text-white">
       {/* 📺 PLAYER */}
       <div className="flex-1 flex flex-col p-4">
-        <div className="text-lg mb-2">
-          {selected ? selected.name : "Selecciona un canal"}
+        <div className="mb-3 max-w-md">
+          <Select
+            value={selected?.url}
+            onValueChange={(value) => {
+              const stream = streams.find((item) => item.url === value);
+              setSelected(stream || null);
+            }}
+          >
+            <SelectTrigger>
+              <SelectValue placeholder="Selecciona un canal" />
+            </SelectTrigger>
+            <SelectContent>
+              {filtered.map((stream, index) => (
+                <SelectItem key={`${stream.url}-${index}`} value={stream.url}>
+                  {stream.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
 
         <video

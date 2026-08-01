@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: extractor
+  namespace: app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: extractor
+  template:
+    metadata:
+      labels:
+        app: extractor
+    spec:
+      imagePullSecrets:
+        - name: ecr-secret
+
+      containers:
+        - name: extractor
+          image: 087889135164.dkr.ecr.us-east-1.amazonaws.com/extractor:20260617-no-cache-v2
+          ports:
+            - containerPort: 3005
+          resources: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: extractor
+  namespace: app
+spec:
+  selector:
+    app: extractor
+  ports:
+    - port: 3005
+      targetPort: 3005

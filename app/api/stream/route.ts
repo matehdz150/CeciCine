@@ -8,14 +8,14 @@ export async function GET(req: NextRequest) {
   }
 
   const range = req.headers.get("range");
+  const targetOrigin = new URL(url).origin;
 
   const res = await fetch(url, {
     headers: {
-      "User-Agent": "Mozilla/5.0",
-      Referer: "https://www.vidking.net/",
-      Origin: "https://www.vidking.net",
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+      Referer: `${targetOrigin}/`,
       Accept: "*/*",
-      Connection: "keep-alive",
       ...(range ? { Range: range } : {}),
     },
   });
@@ -27,6 +27,17 @@ export async function GET(req: NextRequest) {
   // =========================
   if (contentType.includes("mpegurl") || url.includes(".m3u8")) {
     const text = await res.text();
+
+    if (!res.ok || !text.trimStart().startsWith("#EXTM3U")) {
+      return new Response("Invalid upstream HLS playlist", {
+        status: 502,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
     const base = new URL(url);
 
     const rewritten = text

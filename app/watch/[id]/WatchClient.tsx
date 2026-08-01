@@ -1,10 +1,21 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import Player from "@/app/player";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Player, { type PlayerHandle } from "@/app/player";
+import { useWatchRoom } from "@/hooks/useWatchRoom";
 import { pickSubtitleSource } from "@/lib/subtitleSelection";
-import { useRouter } from "next/navigation";
-import { ArrowLeft, Calendar, Flame, Globe, Star } from "lucide-react";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  ArrowLeft,
+  Calendar,
+  Check,
+  Copy,
+  Flame,
+  Globe,
+  LogOut,
+  Star,
+  Users,
+} from "lucide-react";
 
 type Movie = {
   title: string;
@@ -16,10 +27,14 @@ type Movie = {
   vote_average?: number;
   original_language?: string;
   popularity?: number;
+  runtime?: number;
 };
 
 export default function WatchClient({ id }: { id: string }) {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const roomId = searchParams.get("room");
+  const playerRef = useRef<PlayerHandle>(null);
 
   const [movie, setMovie] = useState<Movie | null>(null);
   const [stream, setStream] = useState<string | null>(null);
@@ -27,6 +42,26 @@ export default function WatchClient({ id }: { id: string }) {
     [],
   );
   const [loadingStream, setLoadingStream] = useState(false);
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [copiedRoomLink, setCopiedRoomLink] = useState(false);
+
+  const {
+    room,
+    error: roomError,
+    connectionState,
+    createRoom,
+    leaveRoom,
+    syncPlayer,
+    onPlayerPlay,
+    onPlayerPause,
+    onPlayerSeek,
+    onPlayerSubtitleChange,
+    onPlayerEnded,
+  } = useWatchRoom({
+    roomId,
+    tmdbId: id,
+    playerRef,
+  });
 
   useEffect(() => {
     fetch(`/api/movie?id=${id}`)
@@ -34,8 +69,8 @@ export default function WatchClient({ id }: { id: string }) {
       .then((data) => setMovie(data));
   }, [id]);
 
-  const handlePlay = async () => {
-    if (!movie) return;
+  const handlePlay = useCallback(async () => {
+    if (!movie || loadingStream || stream) return;
 
     setLoadingStream(true);
 
@@ -56,14 +91,113 @@ export default function WatchClient({ id }: { id: string }) {
 
       console.log("SUBS FILTRADOS:", subsData);
 
+      if (!playData.success || !playData.stream) {
+        throw new Error(playData.error || "stream unavailable");
+      }
+
       setStream(playData.stream);
-      setSubtitles(pickSubtitleSource(subsData.subtitles || [], playData.subtitles || []));
+      setSubtitles(
+        pickSubtitleSource(
+          subsData.subtitles || [],
+          playData.subtitles || [],
+        ),
+      );
     } catch (e) {
       console.error("play error", e);
+    } finally {
+      setLoadingStream(false);
     }
+  }, [id, loadingStream, movie, stream]);
 
-    setLoadingStream(false);
+  useEffect(() => {
+    if (movie && roomId && !stream && !loadingStream) {
+      void handlePlay();
+    }
+  }, [handlePlay, loadingStream, movie, roomId, stream]);
+
+  const handleCreateRoom = async () => {
+    if (!movie || creatingRoom) return;
+
+    setCreatingRoom(true);
+
+    try {
+      const createdRoom = await createRoom(
+        movie.runtime ? movie.runtime * 60 : undefined,
+      );
+      const params = new URLSearchParams(searchParams.toString());
+      params.set("room", createdRoom.roomId);
+      router.replace(`/watch/${id}?${params.toString()}`);
+    } catch (error) {
+      console.error("room creation failed", error);
+    } finally {
+      setCreatingRoom(false);
+    }
   };
+
+  const handleCopyRoomLink = async () => {
+    if (!roomId) return;
+
+    const link = `${window.location.origin}/watch/${id}?room=${encodeURIComponent(
+      roomId,
+    )}`;
+
+    await navigator.clipboard.writeText(link);
+    setCopiedRoomLink(true);
+    window.setTimeout(() => setCopiedRoomLink(false), 2_000);
+  };
+
+  const handleLeaveRoom = () => {
+    leaveRoom();
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete("room");
+    const query = params.toString();
+    router.replace(query ? `/watch/${id}?${query}` : `/watch/${id}`);
+  };
+
+  const roomPanel = roomId ? (
+    <div className="rounded-xl border border-white/10 bg-black/80 px-4 py-3 text-white backdrop-blur">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                room ? "bg-green-400" : "bg-yellow-400"
+              }`}
+            />
+            {room ? "Sincronizado" : "Conectando al room"}
+          </div>
+          <div className="mt-1 flex items-center gap-2 text-xs text-gray-300">
+            <Users size={14} />
+            {room?.userCount || 0} conectados
+            <span className="text-gray-600">|</span>
+            <span>{roomId}</span>
+          </div>
+          {roomError && (
+            <p className="mt-1 text-xs text-red-300">{roomError}</p>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleCopyRoomLink}
+            className="rounded-lg bg-white/10 p-2 hover:bg-white/20"
+            aria-label="Copiar enlace del room"
+          >
+            {copiedRoomLink ? <Check size={17} /> : <Copy size={17} />}
+          </button>
+          <button
+            type="button"
+            onClick={handleLeaveRoom}
+            className="rounded-lg bg-red-500/20 p-2 text-red-200 hover:bg-red-500/30"
+            aria-label="Salir del room"
+          >
+            <LogOut size={17} />
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   if (!movie) {
     return (
@@ -84,7 +218,24 @@ export default function WatchClient({ id }: { id: string }) {
           ← Volver
         </button>
 
-        <Player src={stream} subtitles={subtitles} />
+        {roomPanel && (
+          <div className="absolute right-4 top-4 z-[60] w-[min(28rem,calc(100%-6rem))]">
+            {roomPanel}
+          </div>
+        )}
+
+        <Player
+          ref={playerRef}
+          src={stream}
+          subtitles={subtitles}
+          autoPlay={!roomId}
+          onReady={syncPlayer}
+          onPlay={onPlayerPlay}
+          onPause={onPlayerPause}
+          onSeek={onPlayerSeek}
+          onSubtitleChange={onPlayerSubtitleChange}
+          onEnded={onPlayerEnded}
+        />
       </div>
     );
   }
@@ -117,12 +268,27 @@ export default function WatchClient({ id }: { id: string }) {
 
         {/* PLAY */}
         <div className="absolute inset-0 flex items-center justify-center">
-          <button
-            onClick={handlePlay}
-            className="w-14 h-14 sm:w-20 sm:h-20 rounded-full bg-white/20 backdrop-blur flex items-center justify-center hover:scale-110 transition"
-          >
-            ▶
-          </button>
+          <div className="flex flex-col items-center gap-3">
+            <button
+              onClick={handlePlay}
+              className="w-14 h-14 sm:w-20 sm:h-20 rounded-full bg-white/20 backdrop-blur flex items-center justify-center hover:scale-110 transition"
+            >
+              ▶
+            </button>
+
+            {!roomId && (
+              <button
+                type="button"
+                onClick={handleCreateRoom}
+                disabled={
+                  creatingRoom || connectionState !== "connected"
+                }
+                className="rounded-full border border-white/20 bg-black/60 px-4 py-2 text-sm backdrop-blur disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {creatingRoom ? "Creando room..." : "Watch together"}
+              </button>
+            )}
+          </div>
         </div>
 
         {/* TITLE */}
@@ -136,6 +302,12 @@ export default function WatchClient({ id }: { id: string }) {
           </p>
         </div>
       </div>
+
+      {roomPanel && (
+        <div className="fixed right-4 top-4 z-50 w-[min(28rem,calc(100%-2rem))]">
+          {roomPanel}
+        </div>
+      )}
 
       {/* INFO */}
       <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-10 grid grid-cols-1 md:grid-cols-3 gap-6 sm:gap-10">

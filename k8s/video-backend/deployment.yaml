@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: video-backend
+  namespace: app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: video-backend
+  template:
+    metadata:
+      labels:
+        app: video-backend
+    spec:
+      imagePullSecrets:
+        - name: ecr-secret
+      containers:
+        - name: video-backend
+          image: 087889135164.dkr.ecr.us-east-1.amazonaws.com/video-backend:20260621-shadcn-selects-v1
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - secretRef:
+                name: video-backend-env
+          resources: {}
