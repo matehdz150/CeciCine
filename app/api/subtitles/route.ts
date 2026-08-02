@@ -8,10 +8,29 @@ import {
   isSpanishLanguage,
   isSupportedSubtitleLanguage,
 } from "@/lib/wyzie";
+import {
+  durationMatches,
+  lastCueSeconds,
+  releaseLabel,
+} from "@/lib/subtitleTiming";
+import { tmdbFetch } from "@/lib/tmdb";
+import {
+  cacheSubtitleFile,
+  subtitleFetchHeaders,
+} from "@/lib/subtitleFileCache";
 
-const TIMEOUT = 5000;
+const TIMEOUT = 9000;
 const MAX_SUBTITLES = 5;
 const MIN_SPANISH_SUBTITLES = 2;
+
+// La verificacion descarga archivos (~4s la primera vez). Con el stream
+// precalentado, sin este cache los subtitulos serian la nueva espera al darle
+// a reproducir. Mismo TTL que el resto de la app.
+const CACHE_TTL_MS = 1000 * 60 * 10;
+const cache = new Map<
+  string,
+  { data: { url: string; lang: string; label: string }[]; expiresAt: number }
+>();
 
 // =========================
 // 📦 TYPES
@@ -34,6 +53,8 @@ type CleanSubtitle = {
   url: string;
   lang: string;
   score: number;
+  /** Release legible ("720p BluRay YIFY") para distinguir opciones iguales. */
+  label: string;
 };
 
 type SubtitleTextSource = {
@@ -86,6 +107,15 @@ function getScore(s: WyzieSubtitle): number {
 
   if (s.origin === "WEB") score += 2;
   if (s.origin === "BLURAY") score += 3;
+
+  // Un subtitulo timeado para una grabacion de cine o un screener NUNCA va a
+  // cuadrar con un stream BluRay/WEB. El DVDSCR de Interstellar tiene 114 mil
+  // descargas, asi que la popularidad sola lo premiaba.
+  const releaseText = `${s.release || ""} ${s.fileName || ""}`.toLowerCase();
+  const isCam =
+    s.origin === "CAM" ||
+    /\b(cam|hdcam|dvdscr|screener|\bts\b|telesync)\b/.test(releaseText);
+  if (isCam) score -= 10;
 
   if (s.isHearingImpaired) score -= 3;
 
@@ -239,6 +269,11 @@ export async function GET(req: NextRequest) {
   const title = req.nextUrl.searchParams.get("title") || "";
   const originalTitle = req.nextUrl.searchParams.get("originalTitle") || "";
   const year = req.nextUrl.searchParams.get("year") || "";
+  // Duracion real en minutos: la señal que separa "es la pelicula correcta"
+  // de "es el corte correcto".
+  let runtimeMin = Number(req.nextUrl.searchParams.get("runtime")) || 0;
+  const season = req.nextUrl.searchParams.get("season");
+  const episode = req.nextUrl.searchParams.get("episode");
   const apiKey = getWyzieApiKey();
 
   if (!tmdbId) {
@@ -250,6 +285,12 @@ export async function GET(req: NextRequest) {
     return Response.json({ success: false, subtitles: [] });
   }
 
+  const cacheKey = `${tmdbId}:${season || ""}:${episode || ""}`;
+  const hit = cache.get(cacheKey);
+  if (hit && Date.now() < hit.expiresAt) {
+    return Response.json({ success: true, subtitles: hit.data });
+  }
+
   const params = new URLSearchParams({
     id: tmdbId,
     key: apiKey,
@@ -257,9 +298,33 @@ export async function GET(req: NextRequest) {
     language: "es,en",
   });
 
-  const data = await safeFetch(
-    `https://sub.wyzie.io/search?${params.toString()}`
-  );
+  // Sin esto, el id de una serie se interpretaba como id de pelicula: los
+  // episodios de Breaking Bad (tv 1396) recibian subtitulos de El Espejo de
+  // Tarkovsky (movie 1396).
+  if (season && episode) {
+    params.set("season", season);
+    params.set("episode", episode);
+  }
+
+  // Si el cliente no manda la duracion, se resuelve aqui: sin ella no hay
+  // forma de verificar que un candidato sea del corte correcto. Sale en
+  // paralelo con la busqueda de candidatos.
+  const runtimePromise: Promise<number> = runtimeMin
+    ? Promise.resolve(runtimeMin)
+    : season && episode
+      ? tmdbFetch<{ runtime?: number }>(
+          `/tv/${tmdbId}/season/${season}/episode/${episode}`,
+        ).then((d) => d?.runtime || 0)
+      : tmdbFetch<{ runtime?: number }>(`/movie/${tmdbId}`).then(
+          (d) => d?.runtime || 0,
+        );
+
+  const [data, resolvedRuntime] = await Promise.all([
+    safeFetch(`https://sub.wyzie.io/search?${params.toString()}`),
+    runtimePromise.catch(() => 0),
+  ]);
+
+  runtimeMin = resolvedRuntime;
 
   console.log("🧩 wyzie subtitles total:", data.length, "tmdbId:", tmdbId);
 
@@ -295,6 +360,7 @@ export async function GET(req: NextRequest) {
       url: s.url,
       lang: getWyzieLanguage(s),
       score: getScore(s) + getSubtitleMatchScore(s, title, originalTitle, year),
+      label: releaseLabel(s.release, s.fileName),
     }));
 
   console.log("🧩 wyzie subtitles es/en:", subtitles.length, "tmdbId:", tmdbId);
@@ -324,10 +390,25 @@ export async function GET(req: NextRequest) {
     return 0;
   });
 
+  // =========================
+  // ⏱️ SIN DESCARGAS AQUI
+  // =========================
+  // Antes esta ruta bajaba 10 archivos por titulo para medir su duracion.
+  // OpenSubtitles limita a ~200 descargas diarias por IP y su propia pagina de
+  // error avisa: "if you will continue trying to download, your IP will be
+  // blocked by our firewall" durante 24 horas. Verificar 10 por titulo gastaba
+  // la cuota del dia en unas 20 peliculas, cuando de cada una el usuario ve un
+  // solo subtitulo.
+  //
+  // La comprobacion de duracion no se perdio: se mudo al navegador, que ya
+  // tiene el archivo cargado para pintarlo. Ahi cuesta cero descargas y ademas
+  // compara contra la duracion real del stream, mejor dato que el de TMDB.
+  const verified = unique;
+
   const selected: CleanSubtitle[] = [];
   const selectedUrls = new Set<string>();
 
-  const spanishCandidates = unique.filter((subtitle) =>
+  const spanishCandidates = verified.filter((subtitle) =>
     isSpanishLanguage(subtitle.lang),
   );
 
@@ -336,7 +417,7 @@ export async function GET(req: NextRequest) {
     selectedUrls.add(subtitle.url);
   }
 
-  for (const subtitle of unique) {
+  for (const subtitle of verified) {
     if (selected.length >= MAX_SUBTITLES) break;
     if (selectedUrls.has(subtitle.url)) continue;
 
@@ -359,7 +440,13 @@ export async function GET(req: NextRequest) {
   const proxied = selected.map((s) => ({
     url: `/api/subtitle?url=${encodeURIComponent(s.url)}`,
     lang: s.lang,
+    label: s.label,
   }));
+
+  // Vacio no se cachea: pudo ser un fallo momentaneo de Wyzie.
+  if (proxied.length > 0) {
+    cache.set(cacheKey, { data: proxied, expiresAt: Date.now() + CACHE_TTL_MS });
+  }
 
   return Response.json({
     success: true,

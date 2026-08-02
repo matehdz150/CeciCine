@@ -1,26 +1,153 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
-
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+body {
+  /* El boilerplate forzaba Arial aqui y pisaba la Geist que carga el layout:
+     toda la app se veia con la fuente equivocada. */
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+/* =========================================================
+   Animaciones
+   Cortas y discretas a proposito: lo que se siente profesional
+   es que acompanen, no que se noten.
+   ========================================================= */
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Menus que salen desde su boton: nacen pegados al borde inferior. */
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes slide-in-left {
+  from { opacity: 0; transform: translateX(-12px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Tres puntos: el indicador de carga de toda la app. El color lo hereda del
+   texto del contenedor (bg-current), asi sirve igual dentro de un boton que
+   sobre el video. */
+@keyframes dot-bounce {
+  0%, 80%, 100% { transform: translateY(0); opacity: 0.3; }
+  40% { transform: translateY(-4px); opacity: 1; }
+}
+
+@keyframes dot-fade {
+  0%, 80%, 100% { opacity: 0.3; }
+  40% { opacity: 1; }
+}
+
+.loading-dot { animation: dot-bounce 1.2s cubic-bezier(0.22, 1, 0.36, 1) infinite both; }
+.loading-dot:nth-child(2) { animation-delay: 0.16s; }
+.loading-dot:nth-child(3) { animation-delay: 0.32s; }
+
+/* Carril de carteles de la landing. Se desplaza la mitad del ancho porque el
+   contenido va duplicado: al llegar al 50% la posicion coincide con el inicio
+   y el ciclo se reinicia sin salto visible. */
+@keyframes marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+
+.animate-marquee { animation: marquee 60s linear infinite; }
+
+.animate-fade-in { animation: fade-in 0.25s ease-out both; }
+.animate-fade-up { animation: fade-up 0.35s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.animate-pop { animation: pop-in 0.2s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.animate-rise { animation: rise-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.animate-slide-left { animation: slide-in-left 0.3s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+/* Entrada escalonada de cuadriculas y filas. El retraso se corta pronto:
+   pasados ~12 elementos deja de leerse como cascada y empieza a estorbar. */
+.stagger > * {
+  animation: fade-up 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.stagger > *:nth-child(1)  { animation-delay: 0ms; }
+.stagger > *:nth-child(2)  { animation-delay: 25ms; }
+.stagger > *:nth-child(3)  { animation-delay: 50ms; }
+.stagger > *:nth-child(4)  { animation-delay: 75ms; }
+.stagger > *:nth-child(5)  { animation-delay: 100ms; }
+.stagger > *:nth-child(6)  { animation-delay: 125ms; }
+.stagger > *:nth-child(7)  { animation-delay: 150ms; }
+.stagger > *:nth-child(8)  { animation-delay: 175ms; }
+.stagger > *:nth-child(9)  { animation-delay: 200ms; }
+.stagger > *:nth-child(10) { animation-delay: 225ms; }
+.stagger > *:nth-child(n + 11) { animation-delay: 250ms; }
+
+/* =========================================================
+   Scrollbars
+   Las filas horizontales mostraban la barra gruesa del sistema
+   encima de un fondo oscuro.
+   ========================================================= */
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 0.12);
+  border-radius: 9999px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(255 255 255 / 0.22);
+  background-clip: content-box;
+}
+
+/* =========================================================
+   Accesibilidad
+   Quien pidio menos movimiento no deberia recibir ninguno.
+   ========================================================= */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* Excepcion: los puntos de carga. Congelarlos haria que la app se viera
+     colgada justo cuando esta trabajando. Se quedan animados, pero sin
+     desplazamiento: solo un latido de opacidad. */
+  .loading-dot {
+    animation-name: dot-fade !important;
+    animation-duration: 1.4s !important;
+    animation-iteration-count: infinite !important;
+  }
 }

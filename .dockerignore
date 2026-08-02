@@ -1,0 +1,28 @@
+# Secretos: nunca deben entrar al build context.
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+
+# Dependencias y artefactos: se reconstruyen dentro de la imagen.
+node_modules
+.next
+out
+build
+*.tsbuildinfo
+
+# El microservicio tiene su propia imagen.
+services
+
+# Ruido
+.git
+.gitignore
+.DS_Store
+npm-debug.log*
+README.md
+AGENTS.md
+CLAUDE.md
+docker-compose*.yaml
+Dockerfile
+.dockerignore

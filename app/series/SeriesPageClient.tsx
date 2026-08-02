@@ -1,196 +1,272 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Search } from "lucide-react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { SearchX } from "lucide-react";
+import type { Series } from "@/lib/tmdb";
+import type { Genre, SeriesLists } from "@/lib/catalog";
+import type { ContinueWatchingItem } from "@/lib/continueWatching";
+import { removeContinueWatching } from "@/lib/continueWatchingClient";
+import {
+  MediaCard,
+  MediaCardSkeleton,
+  MEDIA_GRID,
+  type MediaCardData,
+} from "../components/MediaCard";
+import { MediaGrid } from "../components/MediaGrid";
+import { ErrorState } from "../components/StateViews";
+import { CategoryTabs, GENRE_TAB, type Tab } from "../components/CategoryTabs";
+import { LoadingDots } from "../components/LoadingDots";
 
-type Series = {
-  id: number;
-  name: string;
-  poster_path: string;
-  first_air_date: string;
-  vote_average: number;
-};
+function toCard(series: Series): MediaCardData {
+  return {
+    href: `/series/${series.id}`,
+    title: series.name,
+    subtitle: series.first_air_date?.slice(0, 4),
+    backdropPath: series.backdrop_path,
+    posterPath: series.poster_path,
+    rating: series.vote_average,
+  };
+}
 
-export default function SeriesPageClient() {
+export default function SeriesPageClient({
+  initialLists,
+  initialContinueWatching,
+  genres,
+}: {
+  initialLists: SeriesLists;
+  initialContinueWatching: ContinueWatchingItem[];
+  genres: Genre[];
+}) {
   const searchParams = useSearchParams();
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const [series, setSeries] = useState<Series[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  const router = useRouter();
   const activeSearch = (searchParams.get("q") || "").trim();
 
-  const fetchTrending = async () => {
-    setLoading(true);
+  // Las listas llegan pintadas desde el servidor: no hay estado de carga
+  // inicial. Vacio en las dos listas grandes solo pasa si TMDB fallo.
+  const lists = initialLists;
+  const failed =
+    initialLists.trending.length === 0 && initialLists.popular.length === 0;
 
-    try {
-      const res = await fetch("https://api.themoviedb.org/3/trending/tv/week", {
-        headers: {
-          Authorization: `Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiI3Zjk5N2VmNWEzMDE5YTk0YzZmOGM5MDBhNzE0YzQ3ZSIsIm5iZiI6MTc3NTIwMzQ2Ni40NTksInN1YiI6IjY5Y2Y3NDhhMjFlYzhlZDRmNDJmNzRhNyIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.7lQHC9AKPP32GEqQpbq1xd5WdXhnYC5Z34lHPOY1hPE`,
-        },
+  const [continueWatching, setContinueWatching] = useState(
+    initialContinueWatching,
+  );
+
+  const [results, setResults] = useState<Series[]>([]);
+  const [searching, setSearching] = useState(false);
+
+  const [activeTab, setActiveTab] = useState("trending");
+
+  // ---------------------------- GENEROS ----------------------------
+  const [genreId, setGenreId] = useState<number | null>(null);
+  const [genreItems, setGenreItems] = useState<Series[]>([]);
+  const [genreLoading, setGenreLoading] = useState(false);
+  const [genreFailed, setGenreFailed] = useState(false);
+  const [genreAttempt, setGenreAttempt] = useState(0);
+
+  const selectGenre = useCallback((id: number | null) => {
+    setGenreId(id);
+    setActiveTab(id === null ? "trending" : GENRE_TAB);
+  }, []);
+
+  const selectTab = useCallback((id: string) => {
+    setActiveTab(id);
+    // Elegir una lista curada sale del genero: no pueden estar los dos activos.
+    setGenreId(null);
+  }, []);
+
+  useEffect(() => {
+    if (genreId === null) return;
+
+    let cancelled = false;
+
+    setGenreLoading(true);
+    setGenreFailed(false);
+
+    fetch(`/api/discover?kind=tv&genre=${genreId}`)
+      .then((r) => {
+        if (!r.ok) throw new Error("fallo");
+        return r.json();
+      })
+      .then((data) => {
+        if (!cancelled) setGenreItems(data.results || []);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setGenreItems([]);
+        setGenreFailed(true);
+      })
+      .finally(() => {
+        if (!cancelled) setGenreLoading(false);
       });
 
-      const data = await res.json();
-      setSeries(data.results || []);
-    } catch (e) {
-      console.error("error trending", e);
-    }
+    return () => {
+      cancelled = true;
+    };
+  }, [genreId, genreAttempt]);
 
-    setLoading(false);
-  };
+  // Solo episodios: las peliculas viven en la seccion de Películas.
+  const continueEpisodes = useMemo(
+    () => continueWatching.filter((item) => item.kind === "tv"),
+    [continueWatching],
+  );
 
-  const fetchSearchResults = async (rawQuery: string) => {
-    const trimmedQuery = rawQuery.trim();
-
-    if (!trimmedQuery) {
-      await fetchTrending();
-      return;
-    }
-
-    setLoading(true);
-
-    try {
-      const res = await fetch(`/api/search-tv?q=${encodeURIComponent(trimmedQuery)}`);
-      const data = await res.json();
-
-      setSeries(data.results || []);
-    } catch (e) {
-      console.error("search error", e);
-    }
-
-    setLoading(false);
-  };
+  const handleRemove = useCallback((mediaId: string) => {
+    setContinueWatching((prev) => prev.filter((i) => i.mediaId !== mediaId));
+    void removeContinueWatching(mediaId);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
 
-    const loadSeries = async () => {
-      if (!activeSearch) {
-        setLoading(true);
+    if (!activeSearch) {
+      setResults([]);
+      setSearching(false);
+      return;
+    }
 
-        try {
-          const res = await fetch("https://api.themoviedb.org/3/trending/tv/week", {
-            headers: {
-              Authorization: `Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiI3Zjk5N2VmNWEzMDE5YTk0YzZmOGM5MDBhNzE0YzQ3ZSIsIm5iZiI6MTc3NTIwMzQ2Ni40NTksInN1YiI6IjY5Y2Y3NDhhMjFlYzhlZDRmNDJmNzRhNyIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.7lQHC9AKPP32GEqQpbq1xd5WdXhnYC5Z34lHPOY1hPE`,
-            },
-          });
+    setSearching(true);
 
-          const data = await res.json();
-
-          if (!cancelled) {
-            setSeries(data.results || []);
-          }
-        } catch (e) {
-          console.error("error trending", e);
-        }
-
-        if (!cancelled) {
-          setLoading(false);
-        }
-
-        return;
-      }
-
-      setLoading(true);
-
-      try {
-        const res = await fetch(`/api/search-tv?q=${encodeURIComponent(activeSearch)}`);
-        const data = await res.json();
-
-        if (!cancelled) {
-          setSeries(data.results || []);
-        }
-      } catch (e) {
-        console.error("search error", e);
-      }
-
-      if (!cancelled) {
-        setLoading(false);
-      }
-    };
-
-    void loadSeries();
+    fetch(`/api/search-tv?q=${encodeURIComponent(activeSearch)}`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (!cancelled) setResults(data.results || []);
+      })
+      .catch(() => {
+        if (!cancelled) setResults([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSearching(false);
+      });
 
     return () => {
       cancelled = true;
     };
   }, [activeSearch]);
 
-  const handleSearch = async () => {
-    const trimmedQuery = searchInputRef.current?.value.trim() || "";
-    const target = trimmedQuery
-      ? `/series?q=${encodeURIComponent(trimmedQuery)}`
-      : "/series";
+  const tabs: Tab[] = useMemo(() => {
+    const base: Tab[] = [
+      { id: "trending", label: "Tendencias" },
+      { id: "onTheAir", label: "Al aire" },
+      { id: "topRated", label: "Mejor calificadas" },
+      { id: "popular", label: "Populares" },
+    ];
 
-    if (trimmedQuery !== activeSearch) {
-      router.push(target);
-      return;
-    }
+    return continueEpisodes.length > 0
+      ? [{ id: "continue", label: "Seguir viendo" }, ...base]
+      : base;
+  }, [continueEpisodes]);
 
-    await fetchSearchResults(trimmedQuery);
-  };
+  const cards: MediaCardData[] =
+    activeTab === "continue"
+      ? continueEpisodes.map((item) => ({
+          href: `/watch/tv/${item.tmdbId}/${item.season ?? 1}/${item.episode ?? 1}`,
+          title: item.title,
+          subtitle: `Temporada ${item.season} · Episodio ${item.episode}`,
+          backdropPath: item.backdropPath,
+          posterPath: item.posterPath,
+        }))
+      : activeTab === GENRE_TAB
+        ? genreItems.map(toCard)
+        : (lists[activeTab as keyof SeriesLists] || []).map(toCard);
 
-  return (
-    <div className="min-h-screen bg-black px-4 py-6 text-white sm:px-8">
-      <div className="mx-auto max-w-6xl">
-        <h1 className="mb-6 text-2xl font-bold sm:text-3xl">Series</h1>
+  // ======================= BUSQUEDA =======================
+  if (activeSearch) {
+    return (
+      <div className="px-4 py-6 sm:px-8">
+        <h1 className="text-xl font-semibold text-white sm:text-2xl">
+          Resultados para “{activeSearch}”
+        </h1>
+        <p className="mt-1 mb-7 text-[13px] text-white/45">
+          {searching
+            ? <LoadingDots size="sm" label="Buscando" />
+            : `${results.length} ${results.length === 1 ? "serie" : "series"}`}
+        </p>
 
-        <div className="relative mb-8">
-          <Search className="absolute top-3 left-3 text-gray-400" size={18} />
-
-          <div className="flex items-center gap-2">
-            <input
-              key={activeSearch}
-              ref={searchInputRef}
-              onKeyDown={(e) => e.key === "Enter" && void handleSearch()}
-              defaultValue={activeSearch}
-              placeholder="Buscar series..."
-              className="w-full rounded-xl border border-white/10 bg-white/10 py-2 pr-4 pl-10 text-sm outline-none focus:border-white/30"
-            />
-            <button
-              onClick={() => void handleSearch()}
-              className="rounded-xl border border-white/10 bg-white/10 px-3 py-2 text-white/80 hover:text-white"
-            >
-              Buscar
-            </button>
-          </div>
-        </div>
-
-        {loading ? (
-          <div className="text-center text-gray-400">Cargando...</div>
-        ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-5">
-            {series.map((s) => (
-              <div
-                key={s.id}
-                onClick={() => router.push(`/series/${s.id}`)}
-                className="group cursor-pointer"
-              >
-                <div className="relative overflow-hidden rounded-xl">
-                  <img
-                    src={`https://image.tmdb.org/t/p/w500${s.poster_path}`}
-                    alt={s.name}
-                    className="h-full w-full object-cover transition group-hover:scale-105"
-                  />
-                </div>
-
-                <div className="mt-2">
-                  <p className="line-clamp-2 text-sm font-medium">{s.name}</p>
-
-                  <p className="text-xs text-gray-400">
-                    {s.first_air_date?.slice(0, 4)} • ⭐ {s.vote_average?.toFixed(1)}
-                  </p>
-                </div>
-              </div>
+        {searching ? (
+          <div className={MEDIA_GRID}>
+            {Array.from({ length: 10 }).map((_, i) => (
+              <MediaCardSkeleton key={i} />
             ))}
           </div>
-        )}
-
-        {!loading && activeSearch && series.length === 0 && (
-          <div className="text-center text-gray-400">
-            No se encontraron series para &quot;{activeSearch}&quot;.
+        ) : results.length > 0 ? (
+          <div className={MEDIA_GRID}>
+            {results.map((s) => (
+              <MediaCard key={s.id} item={toCard(s)} />
+            ))}
           </div>
+        ) : (
+          <div className="flex flex-col items-center gap-3 py-24 text-center">
+            <SearchX size={30} className="text-white/20" />
+            <p className="text-sm text-white/60">
+              No encontramos series para “{activeSearch}”
+            </p>
+            <p className="text-xs text-white/35">
+              Revisa la ortografía o prueba con el título original.
+            </p>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ======================= CATEGORIAS =======================
+  const showingGenre = activeTab === GENRE_TAB;
+
+  return (
+    <div className="px-4 sm:px-8">
+      <CategoryTabs
+        tabs={tabs}
+        active={activeTab}
+        onChange={selectTab}
+        genres={genres}
+        activeGenre={genreId}
+        onGenreChange={selectGenre}
+      />
+
+      <div className="py-7">
+        {showingGenre && genreLoading ? (
+          <div className={MEDIA_GRID}>
+            {Array.from({ length: 10 }).map((_, i) => (
+              <MediaCardSkeleton key={i} />
+            ))}
+          </div>
+        ) : showingGenre && genreFailed ? (
+          <ErrorState
+            message="No pudimos cargar este género."
+            onRetry={() => setGenreAttempt((n) => n + 1)}
+          />
+        ) : !showingGenre && failed ? (
+          <ErrorState
+            message="No pudimos cargar el catálogo."
+            onRetry={() => window.location.reload()}
+          />
+        ) : cards.length > 0 ? (
+          // key por tab: al cambiar de categoria se remonta y la entrada
+          // escalonada se reproduce otra vez.
+          <MediaGrid resetKey={showingGenre ? `genre-${genreId}` : activeTab}>
+            {cards.map((card) => (
+              <MediaCard
+                key={card.href + card.title}
+                item={card}
+                onRemove={
+                  activeTab === "continue"
+                    ? () => {
+                        const match = continueEpisodes.find(
+                          (i) =>
+                            `/watch/tv/${i.tmdbId}/${i.season ?? 1}/${i.episode ?? 1}` ===
+                            card.href,
+                        );
+                        if (match) handleRemove(match.mediaId);
+                      }
+                    : undefined
+                }
+              />
+            ))}
+          </MediaGrid>
+        ) : (
+          <p className="py-24 text-center text-sm text-white/40">
+            No hay series en esta categoría.
+          </p>
         )}
       </div>
     </div>

@@ -1,0 +1,46 @@
+# Compose de produccion para la EC2. Next y el extractor comparten red
+# interna: el extractor NO publica puertos al exterior, solo lo alcanza web.
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # CloudFront pega al origin por HTTP/80.
+    ports:
+      - "80:3000"
+    # Secretos (WYZIE_API_KEY) desde el .env del host, nunca dentro de la imagen.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # `environment` gana sobre `env_file`: el extractor siempre es el local,
+      # aunque el .env traiga la URL vieja de Railway.
+      - NODE_ENV=production
+      - EXTRACTOR_SERVICE_URL=http://extractor:3005
+      # Credenciales de DynamoDB: las toma del rol de instancia via IMDS,
+      # no hay llaves en ningun archivo.
+      - AWS_REGION=us-east-1
+      - WATCH_PROGRESS_TABLE=ceci-watch-progress
+    depends_on:
+      - extractor
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  extractor:
+    build:
+      context: ./services/extractor
+    platform: linux/amd64
+    # Sin `ports`: solo accesible desde la red de compose.
+    expose:
+      - "3005"
+    restart: always
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

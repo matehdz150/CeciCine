@@ -1,6 +1,8 @@
 type Subtitle = {
   url: string;
   lang: string;
+  /** Release legible; pasa integro hasta el menu del player. */
+  label?: string;
 };
 
 const MAX_SUBTITLES = 5;

@@ -1,7 +1,8 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+import { Suspense } from "react";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
-import Header from "./Header";
+import AppShell from "./components/AppShell";
 
 export const metadata: Metadata = {
   title: "Ceci+",
@@ -11,6 +12,18 @@ export const metadata: Metadata = {
     shortcut: "/ceci.jpeg",
     apple: "/ceci.jpeg",
   },
+};
+
+/**
+ * `viewport-fit: cover` es lo que habilita las variables env(safe-area-inset-*).
+ * Sin el, en un iPhone con notch la app no puede saber donde termina la
+ * pantalla util y los controles acaban debajo del indicador de inicio.
+ */
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#000000",
 };
 
 const geistSans = Geist({
@@ -29,19 +42,15 @@ export default function RootLayout({
 }) {
   return (
     <html
-      lang="en"
+      lang="es"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full bg-[#0f0f14] text-white">
-        
-        {/* 🔥 HEADER GLOBAL */}
-        <Header />
-
-        {/* 🔥 CONTENT */}
-        <main className="pt-15"> 
-          {children}
-        </main>
-
+      <body className="min-h-full bg-[#000000] text-white">
+        {/* El shell lee ?q= con useSearchParams, asi que necesita un limite de
+            Suspense para no romper el prerender de las paginas estaticas. */}
+        <Suspense fallback={<div className="min-h-screen bg-[#000000]" />}>
+          <AppShell>{children}</AppShell>
+        </Suspense>
       </body>
     </html>
   );

@@ -41,6 +41,14 @@ export function getExtractorServiceUrls() {
   return urls;
 }
 
-export function buildExtractorUrl(serviceUrl: string, videoUrl: string) {
-  return `${serviceUrl}/extract?url=${encodeURIComponent(videoUrl)}`;
+export function buildExtractorUrl(
+  serviceUrl: string,
+  videoUrl: string,
+  timeoutMs?: number,
+) {
+  const base = `${serviceUrl}/extract?url=${encodeURIComponent(videoUrl)}`;
+
+  // La verificacion puede permitirse esperar mas que alguien que le acaba de
+  // dar a reproducir y esta mirando la pantalla.
+  return timeoutMs ? `${base}&timeout=${timeoutMs}` : base;
 }

@@ -1,185 +1,271 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
-import { Cat, Flower2, Leaf, Search, Sparkles, Stars } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { SearchX } from "lucide-react";
+import type { Movie } from "@/lib/tmdb";
+import type { Genre, HomeLists } from "@/lib/catalog";
+import type { ContinueWatchingItem } from "@/lib/continueWatching";
+import { removeContinueWatching } from "@/lib/continueWatchingClient";
+import {
+  MediaCard,
+  MediaCardSkeleton,
+  MEDIA_GRID,
+  type MediaCardData,
+} from "./components/MediaCard";
+import { MediaGrid } from "./components/MediaGrid";
+import { ErrorState } from "./components/StateViews";
+import { CategoryTabs, GENRE_TAB, type Tab } from "./components/CategoryTabs";
+import { LoadingDots } from "./components/LoadingDots";
 
-type Movie = {
-  id: number;
-  title: string;
-  overview: string;
-  poster_path: string | null;
-  backdrop_path: string | null;
-};
+function toCard(movie: Movie): MediaCardData {
+  return {
+    href: `/watch/${movie.id}`,
+    title: movie.title,
+    subtitle: movie.release_date?.slice(0, 4),
+    backdropPath: movie.backdrop_path,
+    posterPath: movie.poster_path,
+    rating: movie.vote_average,
+  };
+}
 
-export default function HomePageClient() {
+export default function HomePageClient({
+  initialLists,
+  initialContinueWatching,
+  genres,
+}: {
+  initialLists: HomeLists;
+  initialContinueWatching: ContinueWatchingItem[];
+  genres: Genre[];
+}) {
   const searchParams = useSearchParams();
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const [results, setResults] = useState<Movie[]>([]);
-  const [recommend, setRecommend] = useState<Movie[]>([]);
-
-  const router = useRouter();
   const activeSearch = (searchParams.get("q") || "").trim();
 
+  // Las listas llegan pintadas desde el servidor: no hay estado de carga
+  // inicial. Vacio en las dos listas grandes solo pasa si TMDB fallo.
+  const lists = initialLists;
+  const failed =
+    initialLists.trending.length === 0 && initialLists.popular.length === 0;
+
+  const [continueWatching, setContinueWatching] = useState(
+    initialContinueWatching,
+  );
+
+  const [results, setResults] = useState<Movie[]>([]);
+  const [searching, setSearching] = useState(false);
+
+  const [activeTab, setActiveTab] = useState("trending");
+
+  // ---------------------------- GENEROS ----------------------------
+  const [genreId, setGenreId] = useState<number | null>(null);
+  const [genreItems, setGenreItems] = useState<Movie[]>([]);
+  const [genreLoading, setGenreLoading] = useState(false);
+  const [genreFailed, setGenreFailed] = useState(false);
+  const [genreAttempt, setGenreAttempt] = useState(0);
+
+  const selectGenre = useCallback((id: number | null) => {
+    setGenreId(id);
+    setActiveTab(id === null ? "trending" : GENRE_TAB);
+  }, []);
+
+  const selectTab = useCallback((id: string) => {
+    setActiveTab(id);
+    // Elegir una lista curada sale del genero: no pueden estar los dos activos.
+    setGenreId(null);
+  }, []);
+
   useEffect(() => {
-    fetch("/api/recommend")
-      .then((r) => r.json())
-      .then((d) => {
-        console.log("RECOMMEND RAW:", d);
-        setRecommend(d.results || []);
+    if (genreId === null) return;
+
+    let cancelled = false;
+
+    setGenreLoading(true);
+    setGenreFailed(false);
+
+    fetch(`/api/discover?kind=movie&genre=${genreId}`)
+      .then((r) => {
+        if (!r.ok) throw new Error("fallo");
+        return r.json();
+      })
+      .then((data) => {
+        if (!cancelled) setGenreItems(data.results || []);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setGenreItems([]);
+        setGenreFailed(true);
+      })
+      .finally(() => {
+        if (!cancelled) setGenreLoading(false);
       });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [genreId, genreAttempt]);
+
+  // Solo las peliculas: los episodios viven en la seccion de Series.
+  const continueMovies = useMemo(
+    () => continueWatching.filter((item) => item.kind === "movie"),
+    [continueWatching],
+  );
+
+  const handleRemove = useCallback((mediaId: string) => {
+    setContinueWatching((prev) => prev.filter((i) => i.mediaId !== mediaId));
+    void removeContinueWatching(mediaId);
   }, []);
 
   useEffect(() => {
     let cancelled = false;
 
-    const runSearch = async () => {
-      if (!activeSearch) {
-        if (!cancelled) {
-          setResults([]);
-        }
-        return;
-      }
+    if (!activeSearch) {
+      setResults([]);
+      setSearching(false);
+      return;
+    }
 
-      const res = await fetch(`/api/search?q=${encodeURIComponent(activeSearch)}`);
-      const data = await res.json();
+    setSearching(true);
 
-      if (!cancelled) {
-        setResults(data.results || []);
-      }
-    };
-
-    void runSearch();
+    fetch(`/api/search?q=${encodeURIComponent(activeSearch)}`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (!cancelled) setResults(data.results || []);
+      })
+      .catch(() => {
+        if (!cancelled) setResults([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSearching(false);
+      });
 
     return () => {
       cancelled = true;
     };
   }, [activeSearch]);
 
-  const search = async () => {
-    const trimmedQuery = searchInputRef.current?.value.trim() || "";
-    const target = trimmedQuery ? `/?q=${encodeURIComponent(trimmedQuery)}` : "/";
+  // "Seguir viendo" solo aparece si hay algo: un tab vacio no ayuda a nadie.
+  const tabs: Tab[] = useMemo(() => {
+    const base: Tab[] = [
+      { id: "trending", label: "Tendencias" },
+      { id: "nowPlaying", label: "En cines" },
+      { id: "topRated", label: "Mejor calificadas" },
+      { id: "popular", label: "Populares" },
+    ];
 
-    if (trimmedQuery !== activeSearch) {
-      router.push(target);
-      return;
-    }
+    return continueMovies.length > 0
+      ? [{ id: "continue", label: "Seguir viendo" }, ...base]
+      : base;
+  }, [continueMovies]);
 
-    if (!trimmedQuery) {
-      setResults([]);
-      return;
-    }
+  const cards: MediaCardData[] =
+    activeTab === "continue"
+      ? continueMovies.map((item) => ({
+          href: `/watch/${item.tmdbId}`,
+          title: item.title,
+          subtitle: "Película",
+          backdropPath: item.backdropPath,
+          posterPath: item.posterPath,
+        }))
+      : activeTab === GENRE_TAB
+        ? genreItems.map(toCard)
+        : (lists[activeTab as keyof HomeLists] || []).map(toCard);
 
-    const res = await fetch(`/api/search?q=${encodeURIComponent(trimmedQuery)}`);
-    const data = await res.json();
-    setResults(data.results || []);
-  };
+  // ======================= BUSQUEDA =======================
+  if (activeSearch) {
+    return (
+      <div className="px-4 py-6 sm:px-8">
+        <h1 className="text-xl font-semibold text-white sm:text-2xl">
+          Resultados para “{activeSearch}”
+        </h1>
+        <p className="mt-1 mb-7 text-[13px] text-white/45">
+          {searching
+            ? <LoadingDots size="sm" label="Buscando" />
+            : `${results.length} ${results.length === 1 ? "película" : "películas"}`}
+        </p>
 
-  const moviesToShow = activeSearch ? results : recommend ?? [];
+        {searching ? (
+          <div className={MEDIA_GRID}>
+            {Array.from({ length: 10 }).map((_, i) => (
+              <MediaCardSkeleton key={i} />
+            ))}
+          </div>
+        ) : results.length > 0 ? (
+          <div className={MEDIA_GRID}>
+            {results.map((movie) => (
+              <MediaCard key={movie.id} item={toCard(movie)} />
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-3 py-24 text-center">
+            <SearchX size={30} className="text-white/20" />
+            <p className="text-sm text-white/60">
+              No encontramos nada para “{activeSearch}”
+            </p>
+            <p className="text-xs text-white/35">
+              Revisa la ortografía o prueba con el título original.
+            </p>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ======================= CATEGORIAS =======================
+  const showingGenre = activeTab === GENRE_TAB;
 
   return (
-    <div className="relative min-h-screen overflow-hidden bg-[#0f0f14] text-white px-4 py-4 sm:p-6">
-      <div className="pointer-events-none absolute inset-0 overflow-hidden">
-        <Flower2 className="absolute top-16 left-6 h-16 w-16 rotate-12 text-white/5 sm:h-24 sm:w-24" />
-        <Leaf className="absolute top-40 right-10 h-14 w-14 -rotate-12 text-white/5 sm:h-20 sm:w-20" />
-        <Sparkles className="absolute top-24 right-1/3 h-12 w-12 text-white/5 sm:h-16 sm:w-16" />
-        <Stars className="absolute bottom-32 left-10 h-10 w-10 text-white/5 sm:h-14 sm:w-14" />
-        <Cat className="absolute top-[20%] right-[0%] h-14 w-14 text-white/5 sm:h-20 sm:w-20" />
+    <div className="px-4 sm:px-8">
+      <CategoryTabs
+        tabs={tabs}
+        active={activeTab}
+        onChange={selectTab}
+        genres={genres}
+        activeGenre={genreId}
+        onGenreChange={selectGenre}
+      />
 
-        <div className="absolute top-0 left-0 h-56 w-56 rounded-full bg-fuchsia-500/10 blur-3xl sm:h-72 sm:w-72" />
-        <div className="absolute right-0 bottom-0 h-64 w-64 rounded-full bg-amber-400/10 blur-3xl sm:h-80 sm:w-80" />
-      </div>
-
-      <div className="relative mx-auto max-w-7xl">
-        <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex gap-4 overflow-x-auto text-xs text-gray-400 sm:text-sm">
-            <span className="whitespace-nowrap text-white">Movie</span>
-            <button
-              onClick={() => router.push("/series")}
-              className="cursor-pointer whitespace-nowrap hover:text-white"
-            >
-              TV Series
-            </button>
-            <span className="cursor-pointer whitespace-nowrap hover:text-white">
-              Variety
-            </span>
-            <span className="cursor-pointer whitespace-nowrap hover:text-white">
-              Music
-            </span>
+      <div className="py-7">
+        {showingGenre && genreLoading ? (
+          <div className={MEDIA_GRID}>
+            {Array.from({ length: 10 }).map((_, i) => (
+              <MediaCardSkeleton key={i} />
+            ))}
           </div>
-
-          <div className="flex w-full items-center gap-2 sm:w-auto">
-            <input
-              key={activeSearch}
-              ref={searchInputRef}
-              className="w-full rounded-full border border-white/10 bg-[#1a1a22]/90 px-4 py-2 text-sm outline-none backdrop-blur sm:w-[260px]"
-              placeholder="Search..."
-              defaultValue={activeSearch}
-              onKeyDown={(e) => e.key === "Enter" && search()}
-            />
-            <button
-              onClick={search}
-              className="shrink-0 rounded-full border border-white/10 bg-[#1a1a22]/90 p-2.5 text-white/80 hover:text-white"
-            >
-              <Search size={18} />
-            </button>
-          </div>
-        </div>
-
-        {recommend.length > 0 &&
-          !results.length &&
-          !activeSearch &&
-          (() => {
-            const hero = recommend[0];
-
-            return (
-              <div
-                className="relative mb-8 cursor-pointer overflow-hidden rounded-2xl border border-white/10 sm:mb-10 sm:rounded-3xl"
-                onClick={() => router.push(`/watch/${hero.id}`)}
-              >
-                <img
-                  src={`https://image.tmdb.org/t/p/original${hero.backdrop_path}`}
-                  alt={hero.title}
-                  className="h-[200px] w-full object-cover sm:h-[300px]"
-                />
-
-                <div className="absolute inset-0 flex flex-col justify-end bg-gradient-to-t from-black/90 via-black/70 to-transparent p-4 sm:bg-gradient-to-r sm:p-8">
-                  <h1 className="text-xl font-bold sm:text-3xl">{hero.title}</h1>
-
-                  <p className="mt-2 line-clamp-3 text-xs text-gray-300 sm:w-[50%] sm:line-clamp-none sm:text-sm">
-                    {hero.overview}
-                  </p>
-                </div>
-              </div>
-            );
-          })()}
-
-        <div className="grid grid-cols-2 gap-4 sm:gap-6 md:grid-cols-4 lg:grid-cols-5 sm:grid-cols-3">
-          {moviesToShow.map((m) => (
-            <div
-              key={m.id}
-              onClick={() => router.push(`/watch/${m.id}`)}
-              className="group cursor-pointer"
-            >
-              <div className="overflow-hidden rounded-xl border border-white/5 bg-[#1a1a22] sm:rounded-2xl">
-                <img
-                  src={`https://image.tmdb.org/t/p/w300${m.poster_path}`}
-                  alt={m.title}
-                  className="h-[200px] w-full object-cover transition duration-300 group-hover:scale-105 sm:h-[260px]"
-                />
-              </div>
-
-              <p className="mt-2 line-clamp-1 text-xs text-gray-300 sm:text-sm">
-                {m.title}
-              </p>
-            </div>
-          ))}
-        </div>
-
-        {activeSearch && moviesToShow.length === 0 && (
-          <div className="py-10 text-center text-sm text-gray-400">
-            No se encontraron peliculas para &quot;{activeSearch}&quot;.
-          </div>
+        ) : showingGenre && genreFailed ? (
+          <ErrorState
+            message="No pudimos cargar este género."
+            onRetry={() => setGenreAttempt((n) => n + 1)}
+          />
+        ) : !showingGenre && failed ? (
+          <ErrorState
+            message="No pudimos cargar el catálogo."
+            onRetry={() => window.location.reload()}
+          />
+        ) : cards.length > 0 ? (
+          // key por tab: al cambiar de categoria se remonta y la entrada
+          // escalonada se reproduce otra vez.
+          <MediaGrid resetKey={showingGenre ? `genre-${genreId}` : activeTab}>
+            {cards.map((card) => (
+              <MediaCard
+                key={card.href + card.title}
+                item={card}
+                onRemove={
+                  activeTab === "continue"
+                    ? () => {
+                        const match = continueMovies.find(
+                          (i) => `/watch/${i.tmdbId}` === card.href,
+                        );
+                        if (match) handleRemove(match.mediaId);
+                      }
+                    : undefined
+                }
+              />
+            ))}
+          </MediaGrid>
+        ) : (
+          <p className="py-24 text-center text-sm text-white/40">
+            No hay títulos en esta categoría.
+          </p>
         )}
       </div>
     </div>

@@ -2,6 +2,15 @@ import {
   buildExtractorUrl,
   getExtractorServiceUrls,
 } from "@/lib/extractorService";
+import {
+  buildUrl,
+  needsImdb,
+  rankedProviders,
+  recordAttempt,
+} from "@/lib/providers";
+import { getImdbId } from "@/lib/tmdb";
+import { markRealPlayback } from "@/lib/extractorLoad";
+import { validateStream } from "@/lib/streamValidation";
 import { getWyzieSubs } from "@/lib/getSubs";
 import { limitSubtitles } from "@/lib/subtitleSelection";
 import { NextRequest } from "next/server";
@@ -20,6 +29,8 @@ type PlayResult = {
 
 type ExtractorResponse = {
   stream?: string;
+  referer?: string | null;
+  isMaster?: boolean;
   subtitles?: string[];
 };
 
@@ -28,11 +39,15 @@ type CacheEntry = {
   expiresAt: number;
 };
 
-const CACHE_TTL_MS = 1000 * 60 * 60 * 2; // 2 horas
+// 10 min: las URLs firmadas de los proveedores caducan pronto, y una entrada
+// vieja deja la pelicula rota hasta que expire.
+const CACHE_TTL_MS = 1000 * 60 * 10;
 
 // 🔥 cache simple con TTL (puedes cambiar a Redis después)
 const cache = new Map<string, CacheEntry>();
 
+// Barrido al mismo ritmo que el TTL: las entradas vencidas no se quedan
+// ocupando memoria hasta media hora despues.
 setInterval(() => {
   const now = Date.now();
 
@@ -43,7 +58,19 @@ setInterval(() => {
   }
 
   console.log("🧹 cache cleaned:", cache.size);
-}, 1000 * 60 * 30);
+}, CACHE_TTL_MS);
+
+type PlayFailure = { success: false; error?: string };
+
+/**
+ * Extracciones en curso, por tmdbId.
+ *
+ * Hace falta por el precalentado: al abrir la ficha se dispara una extraccion
+ * en segundo plano, y si le das a Reproducir antes de que acabe, sin esto se
+ * lanzaria una SEGUNDA extraccion compitiendo por el unico Chromium. Asi la
+ * segunda peticion se cuelga de la primera.
+ */
+const inFlight = new Map<string, Promise<PlayResult | PlayFailure>>();
 
 export async function GET(req: NextRequest) {
   const tmdbId = req.nextUrl.searchParams.get("tmdbId");
@@ -65,52 +92,96 @@ export async function GET(req: NextRequest) {
     cache.delete(tmdbId);
   }
 
+  // Ya se esta extrayendo este titulo: esperamos ese mismo resultado.
+  const pending = inFlight.get(tmdbId);
+
+  if (pending) {
+    console.log("⏳ enganchado a extraccion en curso:", tmdbId);
+    return Response.json(await pending);
+  }
+
+  const work = resolvePlay(tmdbId);
+  inFlight.set(tmdbId, work);
+
+  try {
+    return Response.json(await work);
+  } finally {
+    inFlight.delete(tmdbId);
+  }
+}
+
+async function resolvePlay(tmdbId: string): Promise<PlayResult | PlayFailure> {
   const extractorServiceUrls = getExtractorServiceUrls();
 
   console.log("🧩 extractor env raw:", process.env.EXTRACTOR_SERVICE_URL ?? "(unset)");
   console.log("🧩 extractor candidates:", extractorServiceUrls);
 
-  // 🥇 mejor ordenados (más rápidos primero)
-  const providers = [
-    // 🥇 los que ya sabes que jalan
-    (id: string) => `https://www.vidking.net/embed/movie/${id}`,
-    (id: string) => `https://vidsrc.xyz/embed/movie/${id}`,
-    (id: string) => `https://player.vidplus.to/embed/movie/${id}`,
+  // El orden ya no esta en el codigo: sale de DynamoDB, ordenado por lo que
+  // se aprendio de intentos reales y de las verificaciones programadas.
+  const providers = await rankedProviders();
 
-    // 🟢 buenos alternativos
-    (id: string) => `https://vidsrc.me/embed/movie/${id}`,
-    (id: string) => `https://vidsrc.to/embed/movie/${id}`,
-    (id: string) => `https://vidsrc.dev/embed/movie/${id}`,
+  if (providers.length === 0) {
+    console.log("⚠️ no hay proveedores habilitados en la tabla");
+    return { success: false, error: "sin proveedores" };
+  }
 
-    // 🟡 funcionan a veces
-    (id: string) => `https://multiembed.mov/?video_id=${id}&tmdb=1`,
-    (id: string) => `https://embed.su/embed/movie/${id}`,
-    (id: string) => `https://moviesapi.club/movie/${id}`,
+  // Presupuesto global: CloudFront corta a los 60s. Mejor devolver el error
+  // bonito con boton de reintentar que quemarse y entregar un 504 pelon.
+  // La verificacion programada cede el paso mientras haya gente viendo.
+  markRealPlayback();
 
-    // 🟡 clones (a veces redirigen a bueno)
-    (id: string) => `https://vidsrc.pm/embed/movie/${id}`,
-    (id: string) => `https://vidsrc.net/embed/movie/${id}`,
+  // CloudFront corta el origen a los 60s: 52 deja margen para responder el
+  // error bonito en vez de que el usuario reciba un 504 pelon.
+  const deadline = Date.now() + 52000;
 
-    // 🔴 fallback agresivo
-    (id: string) => `https://autoembed.cc/embed/movie/${id}`,
-  ];
+  // Algunos proveedores solo aceptan id de IMDB. Se resuelve una vez, y solo
+  // si de verdad hace falta: es una peticion extra a TMDB.
+  const imdbId = providers.some((p) => needsImdb(p, "movie"))
+    ? await getImdbId(tmdbId)
+    : null;
 
-  for (const buildUrl of providers) {
-    const url = buildUrl(tmdbId);
+  for (const provider of providers) {
+    if (Date.now() > deadline) {
+      console.log("⏱️ presupuesto agotado, quedan sin probar");
+      break;
+    }
 
-    console.log("🔍 probando:", url);
+        // Sin el id que pide, la URL saldria incompleta y el fallo seria del
+    // proveedor sin serlo.
+    if (needsImdb(provider, "movie") && !imdbId) {
+      console.log("⏭️ requiere id de IMDB y no lo tenemos:", provider.name);
+      continue;
+    }
+
+    const url = buildUrl(provider, "movie", tmdbId, undefined, undefined, imdbId);
+    const startedAt = Date.now();
+
+    console.log("🔍 probando:", provider.name, url);
 
     try {
       const controller = new AbortController();
 
-      setTimeout(() => controller.abort(), 25000);
+      // El limite por proveedor sale del presupuesto que queda, no de un
+      // numero fijo. Estaba en 25s mientras la extraccion tarda de 12 a 28,
+      // asi que cancelabamos justo antes de que funcionara.
+      const remaining = deadline - Date.now();
+      const attemptTimeout = Math.max(Math.min(remaining, 35000), 8000);
+
+      setTimeout(() => controller.abort(), attemptTimeout);
 
       console.log("⏱️ esperando extractor...");
 
       let data: ExtractorResponse | null = null;
 
       for (const extractorServiceUrl of extractorServiceUrls) {
-        const extractorUrl = buildExtractorUrl(extractorServiceUrl, url);
+        // Corto a proposito: los proveedores que funcionan resuelven entre 4
+        // y 21 segundos. Darles mas solo hace que un proveedor muerto se coma
+        // el presupuesto y no alcancemos a probar el siguiente.
+        const extractorUrl = buildExtractorUrl(
+          extractorServiceUrl,
+          url,
+          Math.min(Math.max(attemptTimeout - 3000, 10000), 25000),
+        );
 
         try {
           console.log("🛰️ extractor:", extractorUrl);
@@ -157,7 +228,10 @@ export async function GET(req: NextRequest) {
       }
 
       if (!data) {
-        console.log("❌ extractor unavailable para:", url);
+        // El extractor no contesto: eso NO es culpa del proveedor. Anotarlo
+        // como fallo suyo hundia en el ranking a proveedores perfectamente
+        // buenos cada vez que Chromium estaba saturado.
+        console.log("❌ extractor no disponible (no se culpa al proveedor):", url);
         continue;
       }
 
@@ -165,10 +239,37 @@ export async function GET(req: NextRequest) {
 
       if (!data.stream) {
         console.log("❌ sin stream:", url);
+        void recordAttempt(provider.name, { ok: false });
         continue;
       }
 
-      console.log("🏆 ganador:", url);
+      // Ultima linea de defensa: aunque la verificacion programada lo haya
+      // marcado bueno, puede haberse descompuesto desde entonces. Cuesta un
+      // par de peticiones con Range y evita mandarle PNG al reproductor.
+      const valid = await validateStream(data.stream, data.referer);
+
+      if (!valid.ok) {
+        console.log("🚫 stream no reproducible:", provider.name, valid.detail);
+        void recordAttempt(provider.name, { ok: false });
+        continue;
+      }
+
+      console.log("🏆 ganador:", provider.name, valid.detail, url);
+
+      // Cada reproduccion real alimenta el ranking: no hacen falta pruebas
+      // sinteticas para los proveedores que ya estamos usando.
+      void recordAttempt(provider.name, {
+        ok: true,
+        ms: Date.now() - startedAt,
+        cdn: (() => {
+          try {
+            return new URL(data.stream).hostname;
+          } catch {
+            return undefined;
+          }
+        })(),
+        isMaster: data.isMaster,
+      });
 
       // 🎬 SUBS
       let wyzieSubs: Subtitle[] = [];
@@ -191,12 +292,14 @@ export async function GET(req: NextRequest) {
 
       const result: PlayResult = {
         success: true,
-        stream: `/api/stream?url=${encodeURIComponent(data.stream)}`,
+        stream: `/api/stream?url=${encodeURIComponent(data.stream)}` +
+          (data.referer ? `&ref=${encodeURIComponent(data.referer)}` : "") +
+          "&v=2",
         subtitles: selectedSubtitles.map((s) => ({
           url: `/api/subtitle?url=${encodeURIComponent(s.url)}`,
           lang: s.lang,
         })),
-        provider: url,
+        provider: provider.name,
       };
 
       // 💾 guardar cache
@@ -205,18 +308,17 @@ export async function GET(req: NextRequest) {
         expiresAt: Date.now() + CACHE_TTL_MS,
       });
 
-      return Response.json(result);
+      return result;
     } catch (e: unknown) {
       if (e instanceof Error && e.name === "AbortError") {
-        console.log("⏱️ timeout:", url);
+        // Timeout nuestro, no negativa del proveedor: no cuenta como fallo.
+        console.log("⏱️ timeout propio, sin penalizar:", url);
       } else {
         console.log("💀 error:", url, e instanceof Error ? e.message : e);
+        void recordAttempt(provider.name, { ok: false });
       }
     }
   }
 
-  return Response.json({
-    success: false,
-    error: "no provider worked",
-  });
+  return { success: false, error: "no provider worked" };
 }

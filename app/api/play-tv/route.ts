@@ -20,10 +20,41 @@ type PlayTvResult = {
 
 type ExtractorResponse = {
   stream?: string;
+  referer?: string | null;
   subtitles?: string[];
 };
 
-const cache = new Map<string, PlayTvResult>();
+type CacheEntry = {
+  data: PlayTvResult;
+  expiresAt: number;
+};
+
+// 10 min, igual que /api/play. Antes este Map no expiraba nunca: cuando la URL
+// firmada del proveedor caducaba, el episodio quedaba roto hasta redesplegar.
+const CACHE_TTL_MS = 1000 * 60 * 10;
+
+const cache = new Map<string, CacheEntry>();
+
+setInterval(() => {
+  const now = Date.now();
+
+  for (const [key, value] of cache.entries()) {
+    if (now >= value.expiresAt) {
+      cache.delete(key);
+    }
+  }
+
+  console.log("🧹 cache TV cleaned:", cache.size);
+}, CACHE_TTL_MS);
+
+type PlayTvFailure = { success: false; error?: string };
+
+/**
+ * Extracciones en curso. El episodio siguiente se precalienta mientras ves el
+ * actual, asi que al saltar hay que engancharse a esa extraccion en vez de
+ * lanzar otra contra el unico Chromium.
+ */
+const inFlight = new Map<string, Promise<PlayTvResult | PlayTvFailure>>();
 
 export async function GET(req: NextRequest) {
   const tmdbId = req.nextUrl.searchParams.get("tmdbId");
@@ -37,11 +68,41 @@ export async function GET(req: NextRequest) {
   const cacheKey = `${tmdbId}-${season}-${episode}`;
 
   // ⚡ cache
-  if (cache.has(cacheKey)) {
-    console.log("⚡ cache hit:", cacheKey);
-    return Response.json(cache.get(cacheKey));
+  const cached = cache.get(cacheKey);
+
+  if (cached) {
+    if (Date.now() < cached.expiresAt) {
+      console.log("⚡ cache hit:", cacheKey);
+      return Response.json(cached.data);
+    }
+
+    console.log("🗑️ cache expired:", cacheKey);
+    cache.delete(cacheKey);
   }
 
+  const pending = inFlight.get(cacheKey);
+
+  if (pending) {
+    console.log("⏳ enganchado a extraccion en curso:", cacheKey);
+    return Response.json(await pending);
+  }
+
+  const work = resolveEpisode(tmdbId, season, episode, cacheKey);
+  inFlight.set(cacheKey, work);
+
+  try {
+    return Response.json(await work);
+  } finally {
+    inFlight.delete(cacheKey);
+  }
+}
+
+async function resolveEpisode(
+  tmdbId: string,
+  season: string,
+  episode: string,
+  cacheKey: string,
+): Promise<PlayTvResult | PlayTvFailure> {
   const extractorServiceUrls = getExtractorServiceUrls();
 
   console.log("🧩 extractor TV env raw:", process.env.EXTRACTOR_SERVICE_URL ?? "(unset)");
@@ -150,7 +211,9 @@ export async function GET(req: NextRequest) {
 
       const result: PlayTvResult = {
         success: true,
-        stream: `/api/stream?url=${encodeURIComponent(data.stream)}`,
+        stream: `/api/stream?url=${encodeURIComponent(data.stream)}` +
+          (data.referer ? `&ref=${encodeURIComponent(data.referer)}` : "") +
+          "&v=2",
         subtitles: selectedSubtitles.map((s) => ({
           url: `/api/subtitle?url=${encodeURIComponent(s.url)}`,
           lang: s.lang,
@@ -158,9 +221,12 @@ export async function GET(req: NextRequest) {
         provider: url,
       };
 
-      cache.set(cacheKey, result);
+      cache.set(cacheKey, {
+        data: result,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
 
-      return Response.json(result);
+      return result;
     } catch (e: unknown) {
       if (e instanceof Error && e.name === "AbortError") {
         console.log("⏱️ timeout:", url);
@@ -170,8 +236,5 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  return Response.json({
-    success: false,
-    error: "no provider worked",
-  });
+  return { success: false, error: "no provider worked" };
 }

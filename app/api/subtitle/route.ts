@@ -1,5 +1,11 @@
 import { NextRequest } from "next/server";
 import iconv from "iconv-lite";
+import {
+  cacheSubtitleFile,
+  getCachedSubtitleFile,
+  subtitleFetchHeaders,
+} from "@/lib/subtitleFileCache";
+import { getStoredSubtitle, storeSubtitle } from "@/lib/subtitleStore";
 
 const TIMEOUT = 8000;
 
@@ -31,7 +37,7 @@ function isBrokenEncoding(text: string) {
 function decodeBuffer(buffer: ArrayBuffer) {
   const uint8 = new Uint8Array(buffer);
 
-  let text = new TextDecoder("utf-8", { fatal: false }).decode(uint8);
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(uint8);
   if (!isBrokenEncoding(text) && text.length > 50) return text;
 
   const encodings = ["windows-1252", "latin1", "iso-8859-1", "ascii"];
@@ -68,49 +74,10 @@ function isValidSubtitle(text: string) {
 }
 
 // =========================
-// 🔥 FILTRO INTELIGENTE
-// =========================
-function normalize(str: string) {
-  return str
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function isRelevantSubtitle(s: any, title: string, year?: string) {
-  const target = normalize(title);
-
-  const sources = [
-    s.release,
-    s.fileName,
-    ...(s.releases || []),
-  ]
-    .filter(Boolean)
-    .map(normalize);
-
-  return sources.some((text) => {
-    // 🔥 filtro por año (si lo tienes)
-    if (year && !text.includes(year)) return false;
-
-    // match fuerte
-    if (text.includes(target)) return true;
-
-    // match parcial
-    const words = target.split(" ");
-    const matches = words.filter((w) => text.includes(w));
-
-    return matches.length >= Math.ceil(words.length * 0.6);
-  });
-}
-
-// =========================
 // 🚀 MAIN
 // =========================
 export async function GET(req: NextRequest) {
   const rawUrl = req.nextUrl.searchParams.get("url");
-  const title = req.nextUrl.searchParams.get("title") || "";
-  const year = req.nextUrl.searchParams.get("year") || "";
 
   if (!rawUrl) {
     return new Response("missing url", { status: 400 });
@@ -129,56 +96,97 @@ export async function GET(req: NextRequest) {
     return new Response("invalid url", { status: 400 });
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT);
-
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: "follow",
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36",
-        Accept: "*/*",
-        Referer: "https://sub.wyzie.io/",
-      },
-    });
-
-    clearTimeout(timeout);
-
-    if (!res.ok) {
-      throw new Error("bad response");
-    }
-
-    const buffer = await res.arrayBuffer();
-    let text = decodeBuffer(buffer);
-
-    if (!isValidSubtitle(text)) {
-      text = new TextDecoder().decode(buffer);
-    }
-
-    const vtt = text.startsWith("WEBVTT") ? text : srtToVtt(text);
-
-    return new Response(vtt, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/vtt",
-        "Access-Control-Allow-Origin": "*",
-        "Cache-Control": "public, max-age=3600",
-      },
-    });
-  } catch (e: any) {
-    console.error("❌ subtitle proxy error:", e);
-
-    return new Response(
-      "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSubtitle unavailable",
-      {
-        status: 200,
-        headers: {
-          "Content-Type": "text/vtt",
-          "Access-Control-Allow-Origin": "*",
-        },
-      },
-    );
+  // 1) Memoria: lo mas rapido, pero se pierde en cada redeploy.
+  const cached = getCachedSubtitleFile(url);
+  if (cached) {
+    return respondWithVtt(cached);
   }
+
+  // 2) DynamoDB: permanente. Cada archivo se baja una sola vez en la vida, y
+  // eso es lo unico que mantiene el consumo debajo de las ~200 descargas
+  // diarias que permite OpenSubtitles.
+  const stored = await getStoredSubtitle(url);
+  if (stored) {
+    return vttResponse(stored);
+  }
+
+  // OpenSubtitles devuelve 403 con una pagina HTML de "limite de descargas"
+  // de forma intermitente: medido desde la instancia, 1 de cada 12 peticiones
+  // identicas. No es la URL ni las cabeceras, es aleatorio — asi que se
+  // reintenta antes de darlo por muerto.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      await new Promise((r) => setTimeout(r, 350 * attempt));
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), TIMEOUT);
+
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        redirect: "follow",
+        headers: subtitleFetchHeaders(),
+      });
+
+      clearTimeout(timeout);
+
+      if (!res.ok) continue;
+
+      const buffer = await res.arrayBuffer();
+
+      // El 403 llega con cuerpo (5.8 KB de HTML), asi que un status 200 no
+      // basta: hay que mirar los bytes.
+      const preview = new TextDecoder("utf-8", { fatal: false })
+        .decode(buffer.slice(0, 400))
+        .trimStart();
+
+      if (!isValidSubtitle(preview) && !preview.startsWith("1")) continue;
+
+      cacheSubtitleFile(url, buffer);
+
+      const vtt = toVtt(buffer);
+      // Se guarda para siempre: es la ultima vez que este archivo cuesta una
+      // descarga. No se espera a que termine, no debe retrasar la respuesta.
+      void storeSubtitle(url, vtt);
+
+      return vttResponse(vtt);
+    } catch {
+      // timeout o red: lo intenta otra vez
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  console.error("❌ subtitle proxy: 3 intentos fallidos", url.slice(-40));
+
+  // Antes aqui se fabricaba un VTT falso con "Subtitle unavailable" y status
+  // 200: el navegador lo trataba como subtitulo valido, lo mostraba en el
+  // segundo 0 y lo cacheaba. Un fallo debe verse como fallo.
+  return new Response("subtitle fetch failed", { status: 404 });
+}
+
+function toVtt(buffer: ArrayBuffer) {
+  let text = decodeBuffer(buffer);
+
+  if (!isValidSubtitle(text)) {
+    text = new TextDecoder().decode(buffer);
+  }
+
+  return text.startsWith("WEBVTT") ? text : srtToVtt(text);
+}
+
+function respondWithVtt(buffer: ArrayBuffer) {
+  return vttResponse(toVtt(buffer));
+}
+
+function vttResponse(vtt: string) {
+  return new Response(vtt, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/vtt",
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "public, max-age=3600",
+    },
+  });
 }

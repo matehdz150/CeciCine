@@ -1,16 +1,24 @@
 import WatchClient from "./WatchClient";
+import { tmdbFetch } from "@/lib/tmdb";
 
+type PageProps = {
+  params: Promise<{ id: string }>;
+};
+
+type MovieMeta = {
+  title?: string;
+  overview?: string;
+  backdrop_path?: string | null;
+};
 
 export async function generateMetadata({ params }: PageProps) {
   const { id } = await params;
 
-  const res = await fetch(
-    `https://api.themoviedb.org/3/movie/${id}?api_key=eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiI3Zjk5N2VmNWEzMDE5YTk0YzZmOGM5MDBhNzE0YzQ3ZSIsIm5iZiI6MTc3NTIwMzQ2Ni40NTksInN1YiI6IjY5Y2Y3NDhhMjFlYzhlZDRmNDJmNzRhNyIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.7lQHC9AKPP32GEqQpbq1xd5WdXhnYC5Z34lHPOY1hPE`
-  );
+  const movie = await tmdbFetch<MovieMeta>(`/movie/${id}?language=es-MX`);
 
-  const movie = await res.json();
-
-  const image = `https://image.tmdb.org/t/p/original${movie.backdrop_path}`;
+  if (!movie?.title) {
+    return { title: "Ceci+" };
+  }
 
   return {
     title: movie.title,
@@ -18,17 +26,15 @@ export async function generateMetadata({ params }: PageProps) {
     openGraph: {
       title: movie.title,
       description: movie.overview,
-      images: [image],
+      images: movie.backdrop_path
+        ? [`https://image.tmdb.org/t/p/original${movie.backdrop_path}`]
+        : [],
     },
   };
 }
 
-type PageProps = {
-  params: Promise<{ id: string }>;
-};
-
 export default async function Page({ params }: PageProps) {
-  const { id } = await params; // 🔥 obligatorio
+  const { id } = await params;
 
   return <WatchClient id={id} />;
 }
